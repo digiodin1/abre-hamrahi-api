@@ -205,12 +205,14 @@ function render() {
   renderGauges(s);
   renderFolders();
   const previousErrors = s.busy && s.lastResult && !s.lastResult.ok ? s.lastResult.errors.map(text => 'خطای نوبت قبل: ' + text) : [];
-  errorParagraphs($('errors'), [...new Set([...(model.error?[model.error]:[]), ...(s.watchError?[s.watchError]:[]), ...(s.scheduleError?[s.scheduleError]:[]), ...s.errors, ...previousErrors])]);
+  const providerErrors = (model.diagnostics?.recent || []).slice(-3).map(note =>
+    `ابرهمراهی · ${note.endpoint} · HTTP ${note.status}: ${note.message}`);
+  errorParagraphs($('errors'), [...new Set([...(model.error?[model.error]:[]), ...(s.watchError?[s.watchError]:[]), ...(s.scheduleError?[s.scheduleError]:[]), ...s.errors, ...previousErrors, ...providerErrors])]);
   const result = s.lastResult;
   $('result').textContent = result ? `${result.audit?'آخرین بررسی صحت':result.preview?'پیش‌نمایش':result.trigger==='daily'?'همگام‌سازی روزانه':'آخرین ارسال'} · ${date(result.at)} · ${nf.format(result.excluded)} استثنا${result.continuation ? ' · '+result.continuation : ''}` : '';
   const run = s.busy ? s.runId : result?.id;
   if (views.run.run !== run) { views.run.run = run; views.run.offset = 0; }
-  $('history').innerHTML = model.history.length ? `<table><thead><tr><th>شروع / پایان</th><th>نوع</th><th>فایل تازه</th><th>بدون تغییر</th><th>حجم</th><th>نتیجه</th></tr></thead><tbody>${model.history.map((h,i)=>`<tr><td><button class="link" data-report="${i}">${date(h.at)}</button>${h.completedAt ? '<br>'+date(h.completedAt) : ''}</td><td>${h.audit?'بررسی صحت':h.retry?'تلاش مجدد':h.preview?'پیش‌نمایش':h.trigger==='daily'?'روزانه':'ارسال'}</td><td>${nf.format(h.uploaded)}</td><td>${nf.format(h.unchanged)}</td><td dir="ltr">${size(h.bytes)}</td><td class="${h.ok?'success':h.windowEnded&&!h.errors.length?'muted':'bad'}">${h.ok?'✓ موفق':h.windowEnded?'پایان بازه · '+nf.format(h.deferred||0)+' در انتظار'+(h.errors.length?' · '+nf.format(h.errors.length)+' خطا':''):'✕ '+nf.format(h.errors.length)+' خطا'}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">گزارشی ثبت نشده است.</div>';
+  $('history').innerHTML = model.history.length ? `<table><thead><tr><th>شروع / پایان</th><th>نوع</th><th>فایل تازه</th><th>بدون تغییر</th><th>حجم</th><th>نتیجه</th></tr></thead><tbody>${model.history.map((h,i)=>`<tr><td><button class="link" data-report="${i}">${date(h.at)}</button>${h.completedAt ? '<br>'+date(h.completedAt) : ''}</td><td>${h.audit?'بررسی صحت':h.retry?'تلاش مجدد':h.preview?'پیش‌نمایش':h.trigger==='daily'?'روزانه':'ارسال'}</td><td>${nf.format(h.uploaded)}</td><td>${nf.format(h.unchanged)}</td><td dir="ltr">${size(h.bytes)}</td><td class="${h.ok?'success':h.windowEnded&&!(h.errorCount??h.errors.length)?'muted':'bad'}">${h.ok?'✓ موفق':h.windowEnded?'پایان بازه · '+nf.format(h.deferred||0)+' در انتظار'+((h.errorCount??h.errors.length)?' · '+nf.format(h.errorCount??h.errors.length)+' خطا':''):'✕ '+nf.format(h.errorCount??h.errors.length)+' خطا'}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">گزارشی ثبت نشده است.</div>';
   renderControls();
 }
 function ensureUpdateControls() {

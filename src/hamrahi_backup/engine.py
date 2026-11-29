@@ -53,6 +53,14 @@ class SyncWindowEnded(BackupError):
         super().__init__('بازهٔ سینک روزانه تمام شد؛ فایل‌های باقی‌مانده در نوبت بعد بررسی می‌شوند.')
 
 
+class FileChanged(BackupError):
+    """The source file moved on while it was being read; retry, never fail the run."""
+
+    def __init__(self, path):
+        super().__init__('فایل هنگام خواندن تغییر کرد؛ در نوبت بعد دوباره بررسی می‌شود: ' + str(path), 409)
+        self.path = path
+
+
 def now():
     return dt.datetime.now().astimezone().isoformat(timespec='seconds')
 
@@ -143,10 +151,16 @@ def check_transfer_url(url):
 
 
 class HamrahiClient:
+    LIST_PAGE = 1000
+    LIST_WORKERS = 6
+    LIST_RETRIES = 4
+
     def __init__(self, state_dir, timeout=60):
         self.state_dir = state_dir
         self.timeout = timeout
         self.lock = threading.RLock()
+        self.diagnostics = []
+        self.last_error = None
         self.opener = PooledHTTPSOpener(urllib.request.build_opener(NoRedirect()))
         self.tokens = {}
         self.session_identity = object()
@@ -159,6 +173,17 @@ class HamrahiClient:
                 self.tokens = tokens
             except Exception:
                 self.session_error = 'نشست ذخیره‌شده قابل بازکردن نیست؛ دوباره وارد شوید.'
+
+    def note(self, endpoint, status, message):
+        entry = {'at': now(), 'endpoint': endpoint, 'status': status, 'message': str(message)[:300]}
+        with self.lock:
+            self.last_error = entry
+            self.diagnostics.append(entry)
+            del self.diagnostics[:-25]
+
+    def health(self):
+        with self.lock:
+            return {'checkedAt': now(), 'lastError': self.last_error, 'recent': list(self.diagnostics)}
 
     @staticmethod
     def validate_tokens(value):
@@ -193,6 +218,7 @@ class HamrahiClient:
                 time.sleep(attempt + 1)
 
     def _json_once(self, method, path, payload=None, auth=True, retry=True, session=None):
+        endpoint = path.split('?', 1)[0]
         if not re.fullmatch(r'v\d+/[a-zA-Z0-9_/?=&.%-]+', path):
             raise BackupError('مسیر API نامعتبر است.')
         with self.lock:
@@ -242,11 +268,15 @@ class HamrahiClient:
                         409: 'نام فایل یا پوشه در مقصد تعارض دارد.',
                         413: 'فضای حساب یا اندازهٔ مجاز فایل کافی نیست.',
                         429: 'تعداد درخواست‌ها زیاد است؛ کمی بعد دوباره تلاش کنید.'}
-            raise BackupError(messages.get(error.code, 'پاسخ ناموفق ابرهمراهی؛ HTTP ' + str(error.code)),
-                              502 if error.code >= 500 else error.code) from None
+            status = 502 if error.code >= 500 else error.code
+            message = messages.get(error.code, 'پاسخ ناموفق ابرهمراهی (' + endpoint + ')؛ HTTP ' + str(error.code))
+            self.note(endpoint, status, message)
+            raise BackupError(message, status) from None
         except (urllib.error.URLError, TimeoutError, OSError):
+            self.note(endpoint, 502, 'ارتباط با ابرهمراهی برقرار نشد یا زمان درخواست تمام شد.')
             raise BackupError('ارتباط با ابرهمراهی برقرار نشد یا زمان درخواست تمام شد.', 502) from None
         except (ValueError, TypeError):
+            self.note(endpoint, 502, 'پاسخ API قابل شناسایی نیست؛ اتصال نیاز به بررسی دارد.')
             raise BackupError('پاسخ API قابل شناسایی نیست؛ اتصال نیاز به بررسی دارد.', 502) from None
 
     def refresh(self):
@@ -320,35 +350,87 @@ class HamrahiClient:
             raise BackupError('ساختار ظرفیت حساب معتبر نیست؛ عدد قبلی حفظ شد.', 502)
         return {'checkedAt': now(), 'used': values[0], 'total': values[1] + values[2]}
 
-    def list_folder(self, parent=None):
-        return self._list_objects(parent)
+    def list_folder(self, parent=None, progress=None):
+        return self._list_objects(parent, progress=progress)
 
-    def list_tree(self, parent):
-        return self._list_objects(parent, recursive=True)
+    def list_tree(self, parent, progress=None):
+        return self._list_objects(parent, recursive=True, progress=progress)
 
-    def _list_objects(self, parent, recursive=False):
-        items, offset = [], 0
-        while True:
-            params = {'is_trash': 'false', 'recursive': 'true' if recursive else 'false', 'limit': 1000, 'offset': offset}
-            if parent is not None:
-                params['parent'] = parent
-            result = self._json('GET', 'v2/flat/list-objects/?' + urllib.parse.urlencode(params))
-            if not isinstance(result, dict) or not isinstance(result.get('results'), list):
-                raise BackupError('ساختار فهرست پوشه‌های ابر تغییر کرده است.')
-            batch = result['results']
-            if any(not isinstance(x, dict) or not isinstance(x.get('name'), str) or type(x.get('id')) is not int for x in batch):
-                raise BackupError('ساختار اعضای پوشهٔ ابری معتبر نیست.', 503)
-            for item in batch:
-                current = item.get('is_current_version', True)
-                if type(current) is not bool:
-                    raise BackupError('وضعیت نسخهٔ فعلی فایل ابری معتبر نیست.', 503)
-                if current:
-                    items.append(item)
+    def _page(self, params, offset):
+        query = dict(params, offset=offset)
+        endpoint = 'v2/flat/list-objects/'
+        failure = None
+        for attempt in range(self.LIST_RETRIES):
+            try:
+                result = self._json('GET', endpoint + '?' + urllib.parse.urlencode(query))
+                if not isinstance(result, dict) or not isinstance(result.get('results'), list):
+                    raise BackupError('ساختار فهرست پوشه‌های ابر تغییر کرده است.')
+                return result
+            except BackupError as error:
+                failure = error
+                if error.status not in (429, 500, 502, 503, 504) or attempt == self.LIST_RETRIES - 1:
+                    break
+                time.sleep(min(15, 2 ** attempt))
+        # The query string is deliberately left out so the note never carries ids.
+        raise BackupError('دریافت فهرست از ' + endpoint + ' ناموفق ماند: ' + str(failure), failure.status) from None
+
+    @staticmethod
+    def _page_items(result):
+        batch = result['results']
+        if any(not isinstance(x, dict) or not isinstance(x.get('name'), str) or type(x.get('id')) is not int for x in batch):
+            raise BackupError('ساختار اعضای پوشهٔ ابری معتبر نیست.', 503)
+        items = []
+        for item in batch:
+            current = item.get('is_current_version', True)
+            if type(current) is not bool:
+                raise BackupError('وضعیت نسخهٔ فعلی فایل ابری معتبر نیست.', 503)
+            if current:
+                items.append(item)
+        return items
+
+    def _list_objects(self, parent, recursive=False, progress=None):
+        """Read every page of a listing concurrently, with bounded retries.
+
+        A provider hiccup on one page used to abort an entire nightly run, so
+        each page is retried and the pages are fetched side by side. Cloud order
+        is preserved by assembling the batches in ascending offset order.
+        """
+        params = {'is_trash': 'false', 'recursive': 'true' if recursive else 'false', 'limit': self.LIST_PAGE}
+        if parent is not None:
+            params['parent'] = parent
+        first = self._page(params, 0)
+        pages = {0: first}
+        if first.get('next'):
+            count = first.get('count')
+            known = type(count) is int and 0 <= count <= self.LIST_PAGE * 5000
+            horizon = max(1, min(-(-count // self.LIST_PAGE) if known else 2, 5000))
+            while True:
+                wave = [index for index in range(1, horizon) if index not in pages][:self.LIST_WORKERS]
+                if wave:
+                    with ThreadPoolExecutor(max_workers=len(wave), thread_name_prefix='cloud-list') as executor:
+                        fetched = list(executor.map(
+                            lambda index: self._page(params, index * self.LIST_PAGE), wave))
+                    for index, result in zip(wave, fetched):
+                        pages[index] = result
+                    if progress:
+                        progress(len(pages), max(horizon, len(pages)))
+                highest = max(pages)
+                top = pages[highest]
+                if not top.get('next'):
+                    break
+                if not top['results']:
+                    raise BackupError('صفحه‌بندی فهرست ابری معتبر نیست.')
+                horizon = highest + 1 + (self.LIST_WORKERS if known else 1)
+                if horizon > 5000:
+                    raise BackupError('صفحه‌بندی فهرست ابری از حد مجاز بیشتر شد.', 503)
+        items = []
+        for index in sorted(pages):
+            result = pages[index]
+            items.extend(self._page_items(result))
             if not result.get('next'):
-                return items
-            if not batch or offset >= 1000000:
-                raise BackupError('صفحه‌بندی فهرست ابری معتبر نیست.')
-            offset += 1000
+                break
+        self.last_error = None
+        return items
 
     def folder(self, name, parent, cache):
         key = (parent, name)
@@ -581,6 +663,7 @@ class BackupManager:
         self.pending_paths = {}
         self.live_folder_stats = {}
         self.volume_saved = {}
+        self.progress_cache = None
         self.active_window_end = None
         self.full_sync_generation = 0
         self.retry_at = 0
@@ -621,6 +704,9 @@ class BackupManager:
         self.configure_folder_schedules()
         try:
             self.history = self.retain_history(json.loads((self.state_dir / 'history.json').read_text('utf-8')))
+            for index, entry in enumerate(self.history):
+                if isinstance(entry, dict):
+                    self.compact_result(entry, index < 3)
             if self.history:
                 self.state['lastResult'] = self.history[0]
         except (OSError, ValueError):
@@ -800,12 +886,8 @@ class BackupManager:
                                        time.monotonic() - self.quota_checked > 90 or
                                        bool(self.state['quotaError']))
             run = self.state.get('runId') if self.state['busy'] else (self.state.get('lastResult') or {}).get('id')
-            counts, total_bytes, matched_bytes = {}, 0, 0
-            if run:
-                with self.db() as db:
-                    counts = dict(db.execute('SELECT status,count(*) FROM run_items WHERE run=? GROUP BY status', (run,)))
-                    total_bytes, matched_bytes = db.execute(
-                        "SELECT coalesce(sum(size),0),coalesce(sum(CASE WHEN status IN ('ok','unchanged','preview','trashed') THEN size ELSE 0 END),0) FROM run_items WHERE run=?", (run,)).fetchone()
+        counts, total_bytes, matched_bytes = self.progress_counts(run) if run else ({}, 0, 0)
+        with self.lock:
             total = sum(counts.values())
             done = sum(counts.get(key, 0) for key in ('ok', 'unchanged', 'preview', 'trashed', 'error'))
             successful = sum(counts.get(key, 0) for key in ('ok', 'unchanged', 'preview', 'trashed'))
@@ -821,16 +903,46 @@ class BackupManager:
             retry_at, attempt = min(retries, default=(None, 0))
             self.state['recovery'] = {'attempt': attempt, 'retryAt': retry_at,
                                       'enabled': self.config['automatic'] and not self.config['automaticPaused']}
-            from .audit import folder_summaries, match_summary
-            folder_stats = folder_summaries(self)
-            return json.loads(json.dumps({'config': self.config, 'state': self.state, 'history': self.history,
-                                          'update': self.updater.snapshot(),
-                                          'folderStats': folder_stats, 'syncMatch': match_summary(self, folder_stats),
-                                          'authenticated': bool(self.client.tokens),
-                                          'error': self.config_error or self.client.session_error,
-                                          'startup': self.startup.status(),
-                                          'provider': {'experimental': False, 'release': __version__, 'checkedOn': '2026-11-07',
-                                                       'mode': self.config['syncBehavior']}}))
+        from .audit import folder_summaries, match_summary
+        folder_stats = folder_summaries(self)
+        diagnostics = self.client.health() if hasattr(self.client, 'health') else {'lastError': None, 'recent': []}
+        with self.lock:
+            notes = [x for x in (self.state.get('lastError'), diagnostics.get('lastError'))
+                     if isinstance(x, dict) and x.get('at')]
+            diagnostics['lastError'] = max(notes, key=lambda x: x['at']) if notes else self.state.get('lastError')
+            payload = {'config': self.config, 'state': self.state, 'history': self.history,
+                       'update': self.updater.snapshot(),
+                       'folderStats': folder_stats, 'syncMatch': match_summary(self, folder_stats),
+                       'authenticated': bool(self.client.tokens),
+                       'error': self.config_error or self.client.session_error,
+                       'diagnostics': diagnostics,
+                       'startup': self.startup.status(),
+                       'provider': {'experimental': False, 'release': __version__, 'checkedOn': '2026-11-07',
+                                    'mode': self.config['syncBehavior']}}
+        return json.loads(json.dumps(payload))
+
+    def progress_counts(self, run):
+        cached = self.progress_cache
+        if cached and cached[0] == run and time.monotonic() - cached[3] < 1.5:
+            return cached[1], cached[2][0], cached[2][1]
+        with self.db() as db:
+            counts = dict(db.execute('SELECT status,count(*) FROM run_items WHERE run=? GROUP BY status', (run,)))
+            total_bytes, matched_bytes = db.execute(
+                "SELECT coalesce(sum(size),0),coalesce(sum(CASE WHEN status IN ('ok','unchanged','preview','trashed') THEN size ELSE 0 END),0) FROM run_items WHERE run=?", (run,)).fetchone()
+        self.progress_cache = (run, counts, (total_bytes, matched_bytes), time.monotonic())
+        return counts, total_bytes, matched_bytes
+
+    @staticmethod
+    def scrub(value):
+        text = re.sub(r'(?i)\b[a-z]:\\[^\s\'"]*', '<path>', str(value))
+        text = re.sub(r'(?<![\w:/])/(?:[^\s/]+/)*[^\s/]+', '<path>', text)
+        return text[:200]
+
+    def note_panel_error(self, error):
+        message = 'عملیات محلی ناموفق بود؛ ' + self.scrub(error)
+        note = {'at': now(), 'type': type(error).__name__, 'message': message[:260]}
+        with self.lock:
+            self.state['lastError'] = note
 
     def update(self, **values):
         with self.lock:
@@ -957,17 +1069,41 @@ class BackupManager:
         daily_ids = [entry.get('id') for entry in history if entry.get('trigger') == 'daily'][:3]
         return [entry for index, entry in enumerate(history) if index < 30 or entry.get('id') in daily_ids]
 
+    @staticmethod
+    def compact_result(result, detailed):
+        # A single failing run used to leave hundreds of long paths in the panel
+        # payload; the count stays exact, the trail stays readable.
+        errors = result.get('errors') or []
+        total = max(result.get('errorCount') or 0, len(errors))
+        result['errorCount'] = total
+        result['errors'] = [str(item)[:300] for item in errors[:10]] if detailed else []
+        samples = result.get('samples') or []
+        result['samples'] = samples[:20] if detailed else []
+        return result
+
     def finish_result(self, result):
         result['completedAt'] = now()
         result['ok'] = not result['errors'] and not result.get('windowEnded', False)
+        result['errorCount'] = len(result['errors'])
+        self.compact_result(result, True)
         with self.lock:
             self.history = [h for h in self.history if h.get('id') != result['id']]
             self.history.insert(0, result)
             self.history = self.retain_history(self.history)
+            for index, entry in enumerate(self.history):
+                if index >= 3 and isinstance(entry, dict):
+                    self.compact_result(entry, False)
             atomic_json(self.state_dir / 'history.json', self.history)
             self.state.update(lastResult=result, errors=result['errors'])
             (self.state_dir / 'active-run.json').unlink(missing_ok=True)
-        keep = [h['id'] for h in self.history if h.get('id')]
+            self.progress_cache = None
+        # Keep detail rows for the newest runs plus the nightly reports that
+        # history still lists, so frequent local change runs cannot wipe a
+        # night's per-file report.
+        keep = [h['id'] for h in self.history[:3] if h.get('id')]
+        for entry in [h for h in self.history if h.get('trigger') == 'daily'][:3]:
+            if entry.get('id') and entry['id'] not in keep:
+                keep.append(entry['id'])
         if keep:
             with self.db() as db:
                 db.execute('DELETE FROM run_items WHERE run NOT IN (' + ','.join('?' for _ in keep) + ')', keep)
@@ -1246,7 +1382,7 @@ class BackupManager:
             raise SyncWindowEnded()
 
     def walk(self, root, config, errors, skips, on_error=None, only_paths=None, empty_directories=None,
-             metadata=None):
+             metadata=None, links=None, deferred=None):
         def failure(path, message):
             errors.append(message)
             if on_error:
@@ -1272,7 +1408,10 @@ class BackupManager:
                 try:
                     info = entry.stat(follow_symlinks=False)
                     if entry.is_symlink() or bool(getattr(info, 'st_file_attributes', 0) & 0x400):
-                        failure(path, 'مسیر پیوندی برای جلوگیری از حلقه دنبال نشد: ' + str(path))
+                        # A pnpm/node_modules junction is a normal part of a tree,
+                        # not a broken file; it is reported and skipped.
+                        if links is not None:
+                            links.append(str(path))
                     elif excluded(path):
                         skips.append(str(path))
                     elif entry.is_dir(follow_symlinks=False):
@@ -1284,7 +1423,10 @@ class BackupManager:
                         if config['maxFileMiB'] and info.st_size > config['maxFileMiB'] * 1048576:
                             failure(path, 'فایل از سقف اندازه بزرگ‌تر است: ' + str(path))
                         elif time.time() - info.st_mtime < config['settleSeconds']:
-                            failure(path, 'فایل اخیراً تغییر کرده؛ در نوبت بعد دوباره بررسی می‌شود: ' + str(path))
+                            if deferred is not None:
+                                deferred.append(path)
+                            else:
+                                failure(path, 'فایل اخیراً تغییر کرده؛ در نوبت بعد دوباره بررسی می‌شود: ' + str(path))
                         else:
                             if metadata is not None:
                                 metadata[path] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -1331,9 +1473,9 @@ class BackupManager:
                     digest.update(block)
             after = path.stat()
             if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
-                raise BackupError('فایل هنگام خواندن تغییر کرده است: ' + str(path))
+                raise FileChanged(path)
         if any(is_link(p) for p in (path, *path.parents)):
-            raise BackupError('مسیر فایل حین خواندن پیوندی شده است؛ ارسال متوقف شد.')
+            raise FileChanged(path)
         if sqlite:
             with target.open('rb') as stream:
                 while True:
@@ -1397,6 +1539,7 @@ class BackupManager:
         prioritize_transfers = result['trigger'] == 'daily' and not preview and not only_paths
         for job in folders:
             root, skips, empty_directories = Path(job['path']), [], []
+            links, deferred = [], []
             scan_errors_before = len(result['errors'])
             try:
                 identity = root.stat()
@@ -1410,7 +1553,7 @@ class BackupManager:
                 self.update(errors=list(result['errors']))
             paths, queued, metadata = [], [], {}
             for path in self.walk(root, config, result['errors'], skips, scan_error, only_paths, empty_directories,
-                                  metadata=metadata):
+                                  metadata=metadata, links=links, deferred=deferred):
                 paths.append(path)
                 queued.append((run, str(path), 'queued', metadata[path][0], '', None))
                 scanned_files += 1
@@ -1421,6 +1564,12 @@ class BackupManager:
                     self.update(phase=f'شمارش فایل‌ها: {scanned_files:,} فایل', current=job['path'])
             with self.db() as db:
                 db.executemany('INSERT OR REPLACE INTO run_items VALUES (?,?,?,?,?,?)', queued)
+            for path in deferred:
+                self.record_item(run, path, 'deferred', self.file_size(path),
+                                 error='فایل هنگام شروع هنوز در حال تغییر بود؛ نوبت بعد دوباره بررسی می‌شود.')
+            result['deferred'] = result.get('deferred', 0) + len(deferred)
+            if links:
+                result['linksSkipped'] = result.get('linksSkipped', 0) + len(links)
             result['excluded'] += len(skips)
             paths.sort(key=lambda path: -metadata[path][0])
             jobs.append((job, paths, len(skips), empty_directories, len(result['errors']) > scan_errors_before,
@@ -1439,18 +1588,30 @@ class BackupManager:
             manifests = []
             for job, paths, excluded_count, empty_directories, scan_failed, metadata, local_bytes in jobs:
                 job_errors_before = len(result['errors'])
+                listing_ready = True
                 if paths and not preview and not only_paths and hasattr(self.client, 'list_tree'):
-                    self.update(phase='دریافت یکجای فهرست پوشهٔ ابری', current=job['path'])
-                    layout.prime(layout.parent(job, Path('inventory')))
+                    self.update(phase='دریافت فهرست پوشهٔ ابری', current=job['path'])
+                    listing_ready = layout.prime(
+                        layout.parent(job, Path('inventory')),
+                        progress=lambda done, total: self.update(
+                            phase=f'دریافت فهرست ابری: صفحهٔ {done:,} از {total:,}', current=job['path']))
+                    if not listing_ready:
+                        result.setdefault('warnings', []).append(
+                            'فهرست یکجای ابر در این نوبت کامل نشد؛ ادامه با بررسی پوشه‌به‌پوشه انجام شد. ' +
+                            str(layout.last_error))
                 live_summary = None
                 cloud_by_path = {}
+                usage = None
                 if not preview and not only_paths:
                     from .audit import config_stamp, local_usage, volume_stamp
                     self.update(phase='اندازه‌گیری حجم کل پوشه', current=job['path'], fileStage=None)
+                    usage = local_usage(self, Path(job['path']))
                     cloud_bytes = cloud_files = 0
                     pending_folders = [(layout.parent(job, Path('inventory')), '')]
                     seen_folders = set()
-                    while pending_folders:
+                    # Without the bulk listing, walking every cloud folder here
+                    # would cost thousands of requests; the audit covers it instead.
+                    while pending_folders and listing_ready:
                         self.cancelled()
                         folder_id, prefix = pending_folders.pop()
                         if folder_id in seen_folders:
@@ -1464,14 +1625,15 @@ class BackupManager:
                                     cloud_by_path[prefix + name] = (item['id'], item['size'])
                             else:
                                 pending_folders.append((item['id'], prefix + name + '/'))
-                    live_summary = dict(local_usage(self, Path(job['path'])),
-                        run=run, checkedAt=now(), measuredAt=time.time_ns(), configStamp=config_stamp(config),
-                        volumeStamp=volume_stamp(config),
-                        localBytes=local_bytes, localFiles=len(paths),
-                        cloudBytes=cloud_bytes, cloudFiles=cloud_files,
-                        excluded=excluded_count, complete=False, issues=0, verifiedFiles=0,
-                        assurance='size-and-identity', inProgress=True)
-                    self.publish_volume(job['id'], live_summary, force=True)
+                    if listing_ready:
+                        live_summary = dict(usage,
+                            run=run, checkedAt=now(), measuredAt=time.time_ns(), configStamp=config_stamp(config),
+                            volumeStamp=volume_stamp(config),
+                            localBytes=local_bytes, localFiles=len(paths),
+                            cloudBytes=cloud_bytes, cloudFiles=cloud_files,
+                            excluded=excluded_count, complete=False, issues=0, verifiedFiles=0,
+                            assurance='size-and-identity', inProgress=True)
+                        self.publish_volume(job['id'], live_summary, force=True)
                 def cloud_volume(delta, count):
                     if live_summary is not None:
                         with self.lock:
@@ -1535,10 +1697,19 @@ class BackupManager:
                         if fast:
                             digest, size, mtime, is_sqlite = old[0], old[3], source_before[1], False
                         else:
-                            with snapshot_lock:
-                                if batch_failed.is_set():
-                                    return
-                                digest, size, mtime, is_sqlite = self.snapshot(path, staged)
+                            for attempt in range(3):
+                                with snapshot_lock:
+                                    if batch_failed.is_set():
+                                        return
+                                    try:
+                                        digest, size, mtime, is_sqlite = self.snapshot(path, staged)
+                                        break
+                                    except FileChanged:
+                                        if attempt == 2:
+                                            raise
+                                # A file still being written deserves a short pause
+                                # before the retry; never hold the lock while waiting.
+                                time.sleep(0.5 * (attempt + 1))
                         if config['maxFileMiB'] and size > config['maxFileMiB'] * 1048576:
                             raise BackupError('snapshot از سقف اندازه بزرگ‌تر است: ' + str(path))
                         filename = path.name
@@ -1635,6 +1806,12 @@ class BackupManager:
                     except (OSError, sqlite3.Error, BackupError) as error:
                         if isinstance(error, SyncWindowEnded) or self.stop.is_set():
                             raise
+                        if isinstance(error, FileChanged):
+                            # Not a failure: the next pass sees the finished file.
+                            self.record_item(run, path, 'deferred', self.file_size(path), error=str(error))
+                            with result_lock:
+                                result['deferred'] = result.get('deferred', 0) + 1
+                            return
                         message = str(error) if isinstance(error, BackupError) else 'خواندن یا snapshot فایل ناموفق بود: ' + str(path)
                         self.record_item(run, path, 'error', self.file_size(path), error=message)
                         errors.append(message)
@@ -1679,20 +1856,23 @@ class BackupManager:
                             result['errors'].append(str(error))
                             self.record_item(run, directory, 'error', error=str(error))
                 if not preview and not only_paths:
-                    if config['syncBehavior'] == 'mirror' and not scan_failed and len(result['errors']) == job_errors_before:
+                    if (config['syncBehavior'] == 'mirror' and not scan_failed and listing_ready
+                            and len(result['errors']) == job_errors_before):
                         from .mirror import prune_cloud
                         prune_cloud(self, job, config, layout, run, result, source_identities.get(job['id']))
                     from .audit import capture_synced_folder
                     self.update(phase='اندازه‌گیری پوشهٔ محلی و ابری', current=job['path'], fileStage=None)
                     summary = capture_synced_folder(self, config, job, paths, result,
-                                                    verify_existing and config['verifyUploads'])
+                                                    verify_existing and config['verifyUploads'],
+                                                    layout=layout, usage=usage)
                     summary['excluded'] = excluded_count
                     with self.db() as db:
                         db.execute('UPDATE folder_audits SET payload=? WHERE job=?',
                                    (json.dumps(summary), job['id']))
                     with self.lock:
                         self.live_folder_stats.pop(job['id'], None)
-                complete = not scan_failed and len(result['errors']) == job_errors_before
+                complete = (not scan_failed and listing_ready
+                            and len(result['errors']) == job_errors_before)
                 if not preview and config['syncBehavior'] == 'mirror':
                     if complete:
                         result['completedJobs'].append(job['id'])

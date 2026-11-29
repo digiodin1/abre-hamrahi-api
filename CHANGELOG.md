@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.10 - 2026-11-29
+
+- A failed bulk listing no longer aborts the whole folder: listing pages are fetched with bounded retries and then reported as a warning, and the remaining files still upload.
+- Cloud listings run concurrently and are shared between the sync planner and the audit, cutting the number of listing round-trips per run.
+- Directory links, junction points and files that were still being written are no longer counted as errors; deferred files are retried on the next turn.
+- Provider failures record the endpoint and HTTP status, and the panel shows the last cloud error instead of a generic message.
+- File details keep only the most recent runs, so the panel and the local database no longer carry millions of stale rows.
+
 ## 1.7.9 - 2026-11-25
 
 - Windows daily sync processes new, changed or potentially missing files before likely unchanged files within the same time window.

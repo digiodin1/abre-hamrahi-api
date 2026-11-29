@@ -167,13 +167,12 @@ class CompleteSyncTests(unittest.TestCase):
 
     def test_size_identity_mismatch_after_upload_cannot_finish_successfully(self):
         (self.source / 'a.txt').write_bytes(b'data')
-        listing = self.cloud.list_folder
-        def observed(parent=None):
-            items = listing(parent)
-            if any(item.get('name') == 'a.txt' for item in items):
-                return [item | {'size': 0} if item.get('name') == 'a.txt' else item for item in items]
-            return items
-        with patch.object(self.cloud, 'list_folder', side_effect=observed):
+        upload = self.cloud.upload
+        # The provider confirms the object with the wrong byte count: the
+        # upload receipt check must refuse to call this run successful.
+        def stored(path, name, parent, **options):
+            return upload(path, name, parent, **options) | {'size': 0}
+        with patch.object(self.cloud, 'upload', side_effect=stored):
             self.manager.sync()
         self.assertFalse(self.manager.state['lastResult']['ok'])
         self.assertEqual(self.manager.public()['state']['progress']['failed'], 1)

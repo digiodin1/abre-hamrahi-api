@@ -224,7 +224,10 @@ class EngineTests(unittest.TestCase):
         config['settleSeconds'] = 3600
         self.engine.save_config(config)
         self.engine.sync(preview=True)
-        self.assertFalse(self.engine.state['lastResult']['ok'])
+        # A file that is still being written is deferred for the next pass, so
+        # it is reported as waiting instead of as a failure.
+        self.assertEqual(self.engine.state['lastResult']['errors'], [])
+        self.assertEqual(self.engine.state['lastResult']['deferred'], 1)
         self.assertEqual(self.engine.state['lastResult']['files'], 0)
 
     def test_config_rejects_overlap_root_duplicate_id_and_unsafe_state(self):

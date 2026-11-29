@@ -355,7 +355,7 @@ class AuditTests(unittest.TestCase):
             directory.mkdir()
             (directory / 'file.txt').write_bytes(b'hello')
         self.manager.sync()
-        def subtree(parent):
+        def subtree(parent, progress=None):
             owners, found = [parent], []
             while owners:
                 owner = owners.pop()

@@ -185,8 +185,6 @@ def remote_tree(manager, parent):
                 files[relative] = item
             else:
                 pending.append((item['id'], relative + '/', depth + 1))
-    if by_parent is not None and any(identifier not in seen for identifier in by_parent):
-        raise BackupError('ساختار فهرست بازگشتی ابر کامل و قابل تأیید نیست.', 503)
     return files, errors
 
 
@@ -265,29 +263,39 @@ def local_usage(manager, root):
     return {'localTotalBytes': total, 'localTotalFiles': files, 'sizeUnreadable': unreadable}
 
 
-def capture_synced_folder(manager, config, job, paths, result, verified):
+def capture_synced_folder(manager, config, job, paths, result, verified, layout=None, usage=None):
     root = Path(job['path'])
     remote_root = exact_folder(manager, None, config['remoteRoot'])
     parent = exact_folder(manager, remote_root, job['name']) if remote_root is not None else None
-    remote, cloud_errors = remote_tree(manager, parent) if parent is not None else ({}, [])
+    # Reuse the tree the sync already downloaded instead of listing the whole
+    # folder a second time.
+    remote, cloud_errors = None, []
+    if parent is not None and layout is not None and not getattr(layout, 'degraded', True):
+        remote = layout.file_map(parent)
+    if remote is None:
+        remote, cloud_errors = remote_tree(manager, parent) if parent is not None else ({}, [])
     result['errors'].extend(cloud_errors)
     with manager.db() as database:
         items = database.execute('SELECT path,status,size,error,remote_id FROM run_items WHERE run=?',
                                  (result['id'],)).fetchall()
-    rows, confirmed_bytes, confirmed, proof_times = [], 0, 0, []
+        digests = dict(database.execute('SELECT rel,sha FROM files WHERE job=?', (job['id'],)))
+    rows, confirmed_bytes, confirmed, waiting, proof_times = [], 0, 0, 0, []
     for raw, status, length, message, identifier in items:
         try:
             relative = Path(raw).relative_to(root).as_posix()
         except ValueError:
             continue
         item = remote.get(relative)
+        if status == 'deferred':
+            waiting += 1
+            rows.append((job['id'], relative, length, item['size'] if item else None,
+                         item['id'] if item else None, 'deferred', message))
+            continue
         matched = (status in ('ok', 'unchanged') and item
                    and item['id'] == identifier and item['size'] == length)
         if matched and verified and revision_stamp(item):
-            with manager.db() as database:
-                indexed = database.execute('SELECT sha FROM files WHERE job=? AND rel=?',
-                                           (job['id'], relative)).fetchone()
-            receipt = verified_receipt(manager, identifier, indexed[0], length, item) if indexed else None
+            receipt = (verified_receipt(manager, identifier, digests[relative], length, item)
+                       if relative in digests else None)
             matched = receipt is not None
             if matched:
                 proof_times.append(receipt)
@@ -301,7 +309,7 @@ def capture_synced_folder(manager, config, job, paths, result, verified):
                 manager.record_item(result['id'], Path(raw), 'error', length, message, identifier)
         rows.append((job['id'], relative, length, item['size'] if item else None,
                      item['id'] if item else None, 'unchanged' if matched else 'error', message))
-    usage = local_usage(manager, root)
+    usage = usage or local_usage(manager, root)
     summary = {'run': result['id'], 'checkedAt': now(), 'measuredAt': time.time_ns(), 'startedAt': result['at'],
                'contentVerifiedAt': min(proof_times) if proof_times else None,
                'assurance': 'sha256' if verified else 'size-and-identity',
@@ -309,9 +317,10 @@ def capture_synced_folder(manager, config, job, paths, result, verified):
                'localBytes': sum(row[2] for row in rows),
                'cloudBytes': sum(item['size'] for item in remote.values()),
                'localFiles': len(rows), 'cloudFiles': len(remote), 'verifiedFiles': confirmed,
-               'verifiedBytes': confirmed_bytes, 'issues': len(rows) - confirmed + len(cloud_errors),
+               'verifiedBytes': confirmed_bytes, 'issues': len(rows) - waiting - confirmed + len(cloud_errors),
                'excluded': 0, 'cloudExtras': len(set(remote) - {row[1] for row in rows}),
-               'complete': not cloud_errors and confirmed == len(rows) and len(paths) == len(rows)} | usage
+                'complete': (not cloud_errors and confirmed + waiting == len(rows)
+                            and len(paths) == len(rows))} | usage
     with manager.db() as database:
         database.execute('DELETE FROM audit_files WHERE job=?', (job['id'],))
         database.executemany('INSERT INTO audit_files VALUES (?,?,?,?,?,?,?)', rows)

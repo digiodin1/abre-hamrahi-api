@@ -190,5 +190,8 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {'error': 'ساختار JSON معتبر نیست.'})
         except TimeoutError:
             self.reply(408, {'error': 'مهلت درخواست تمام شد.'})
-        except Exception:
+        except Exception as error:
+            # Keep one sanitized note so the panel can explain what broke,
+            # without ever echoing local paths back to the browser.
+            self.server.manager.note_panel_error(error)
             self.reply(500, {'error': 'عملیات محلی ناموفق بود؛ تنظیمات و فضای دیسک را بررسی کنید.'})

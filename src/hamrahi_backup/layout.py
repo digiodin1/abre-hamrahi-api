@@ -14,6 +14,8 @@ class CloudLayout:
         self.error, self.sanitize, self.cancelled = error, sanitize, cancelled
         self.cache = {}
         self.listings = {}
+        self.degraded = False
+        self.last_error = None
         self.verifier = verifier or (lambda item, digest, size: self.client.verify(
             item['id'], digest, size, cancelled=self.cancelled))
 
@@ -27,32 +29,68 @@ class CloudLayout:
         self.listings[parent] = dict(zip(names, items))
         return self.listings[parent]
 
-    def prime(self, parent):
+    def prime(self, parent, progress=None):
+        """Warm one recursive listing so later lookups stay local.
+
+        A failed bulk listing is a signal to fall back to per-folder reads, not
+        a reason to abandon the whole sync.
+        """
+        self.degraded, self.last_error = False, None
         if not hasattr(self.client, 'list_tree'):
-            return
-        groups, identities = {parent: {}}, set()
-        for item in self.client.list_tree(parent):
-            name, identifier, owner = item.get('name'), item.get('id'), item.get('parent')
-            if (identifier in identities or identifier == parent or not isinstance(name, str)
-                    or name in ('', '.', '..') or '/' in name or '\\' in name):
-                raise self.error('فهرست بازگشتی ابر عضو نامعتبر یا تکراری دارد.', 503)
-            identities.add(identifier)
-            siblings = groups.setdefault(owner, {})
-            if name in siblings:
-                raise self.error('نام تکراری در پوشهٔ ابری وجود دارد؛ انتخاب خودکار امن نیست.')
-            siblings[name] = item
-            if not item.get('key'):
-                groups.setdefault(identifier, {})
-        pending, visited = [parent], set()
-        while pending:
-            owner = pending.pop()
-            if owner in visited:
-                raise self.error('ساختار پوشه‌های ابر چرخه دارد.', 503)
-            visited.add(owner)
-            pending.extend(item['id'] for item in groups[owner].values() if not item.get('key'))
-        if set(groups) != visited:
-            raise self.error('ساختار فهرست بازگشتی ابر کامل نیست.', 503)
+            return False
+        try:
+            raw = {}
+            for item in self.client.list_tree(parent, progress=progress):
+                if not isinstance(item, dict) or type(item.get('id')) is not int:
+                    raise self.error('فهرست بازگشتی ابر عضو نامعتبر دارد.', 503)
+                raw.setdefault(item.get('parent'), []).append(item)
+            # Only the subtree under ``parent`` matters. A recursive listing may
+            # also carry the folder itself, its ancestors or siblings; those are
+            # ignored instead of being treated as a broken listing.
+            groups, pending, visited = {}, [parent], set()
+            while pending:
+                owner = pending.pop()
+                if owner in visited:
+                    raise self.error('ساختار پوشه‌های ابر چرخه دارد.', 503)
+                visited.add(owner)
+                folder = {}
+                for item in raw.get(owner, []):
+                    name = item.get('name')
+                    if (not isinstance(name, str) or name in ('', '.', '..')
+                            or '/' in name or '\\' in name):
+                        raise self.error('فهرست بازگشتی ابر عضو نامعتبر یا تکراری دارد.', 503)
+                    if name in folder:
+                        raise self.error('نام تکراری در پوشهٔ ابری وجود دارد؛ انتخاب خودکار امن نیست.')
+                    folder[name] = item
+                    if not item.get('key'):
+                        pending.append(item['id'])
+                groups[owner] = folder
+        except Exception as error:
+            self.cancelled()
+            self.degraded, self.last_error = True, str(error)[:300]
+            return False
         self.listings.update(groups)
+        return True
+
+    def file_map(self, parent):
+        """Relative path -> cloud item for a primed tree, or None when unsure."""
+        if self.degraded or parent not in self.listings:
+            return None
+        result, pending, seen = {}, [(parent, '')], set()
+        while pending:
+            owner, prefix = pending.pop(0)
+            if owner in seen or len(seen) > 4096:
+                return None
+            seen.add(owner)
+            for name, item in self.listings.get(owner, {}).items():
+                if item.get('key'):
+                    size = item.get('size')
+                    if type(size) is not int or size < 0:
+                        return None
+                    result[prefix + name] = item
+                else:
+                    pending.append((item['id'], prefix + name + '/'))
+        return result
 
     def folder(self, name, parent, legacy=None):
         key = (parent, name)
