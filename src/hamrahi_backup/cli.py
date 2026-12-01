@@ -111,11 +111,17 @@ def main(argv=None):
                 manager.close()
                 server.server_close()
                 scheduler.join(timeout=2)
-                if manager.work_lock.acquire(timeout=195):
+                # A worker blocked in a network read or on a locked file used to
+                # keep the process alive for minutes and no second instance could
+                # start. Bounded wait, then leave the OS lock to the kernel so a
+                # restart is always possible; the journal resumes on next start.
+                if manager.work_lock.acquire(timeout=20):
                     manager.work_lock.release()
                 else:
-                    print('Shutdown timed out; the interrupted file was not confirmed. Run backup again.', file=sys.stderr)
+                    print('Shutdown timed out; forcing exit. The next run resumes the queue.',
+                          file=sys.stderr)
                     shutdown_failed = True
+                    os._exit(1)
             if shutdown_failed:
                 return 1
     except (OSError, RuntimeError) as error:

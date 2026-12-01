@@ -83,11 +83,16 @@ class CompleteSyncTests(unittest.TestCase):
             (self.source / f'{number:02}.txt').write_bytes(b'data')
         def offline(*args, **options):
             raise engine.BackupError('synthetic service outage', 502)
-        with patch.object(self.cloud, 'upload', side_effect=offline) as uploads:
+        # Real pauses stretch for minutes; the pause itself is covered by the
+        # throughput tests, this case only checks the circuit breaker.
+        with patch.object(self.cloud, 'upload', side_effect=offline) as uploads, \
+                patch.object(engine, 'OUTAGE_PAUSE_SECONDS', (0, 0, 0, 0)):
             self.manager.start('sync')
             self.assertTrue(self.manager.work_lock.acquire(timeout=10))
             self.manager.work_lock.release()
-        self.assertLess(uploads.call_count, 40)
+        # The run pauses and retries instead of abandoning the night, but each
+        # file is capped, so a total outage cannot spin forever.
+        self.assertLessEqual(uploads.call_count, 40 * (engine.TRANSIENT_RETRIES + 1))
         self.assertFalse(self.manager.state['lastResult']['ok'])
         state = self.manager.public()['state']['progress']
         self.assertGreater(state['waiting'], 0)

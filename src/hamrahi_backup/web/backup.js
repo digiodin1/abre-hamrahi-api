@@ -128,9 +128,9 @@ function renderGauges(state) {
   quotaStatus.classList.toggle('bad', !state.quotaRefreshing && !!(state.quotaError || (!model.authenticated && model.error)));
   const match = model.syncMatch || {}, percent = Number.isFinite(match.percent) ? match.percent : null;
   setGauge('activity',percent);
-  $('activity-value').textContent = Number.isFinite(percent) ? nf.format(match.complete ? 100 : Math.min(99.99, Math.round(percent*100)/100))+'٪' : '—';
+  $('activity-value').textContent = Number.isFinite(percent) ? nf.format(Math.round(Math.min(100,percent)*100)/100)+'٪' : '—';
   $('activity-label').textContent = 'درصد تطابق حجم ابر و محلی';
-  $('activity-detail').textContent = `کل محلی: ${size(match.totalBytes||0)} · ابر: ${size(match.cloudBytes||0)} · اختلاف: ${size(Math.abs((match.totalBytes||0)-(match.cloudBytes||0)))} · خارج از انتخاب سینک: ${size(match.excludedBytes||0)}${match.stale ? ' · آخرین اندازه‌گیری' : ''}${match.checkedAt ? ` · ${date(match.checkedAt)}` : ''}`;
+  $('activity-detail').textContent = `تطابق حجم ${Number.isFinite(match.bytePercent) ? nf.format(match.bytePercent)+'٪' : '—'} · تطابق فایل ${Number.isFinite(match.filePercent) ? nf.format(match.filePercent)+'٪' : '—'} · محلی: ${size(match.totalBytes||0)} · ابر: ${size(match.cloudBytes||0)} · باقی‌مانده: ${size(match.remainingBytes||0)}${match.excludedBytes ? ` · خارج از سینک ${size(match.excludedBytes)}` : ''}${match.stale ? ' · آخرین اندازه‌گیری' : ''}${match.checkedAt ? ` · ${date(match.checkedAt)}` : ''}`;
   $('activity-gauge').classList.toggle('gauge-error',!match.complete && !!state.errors?.length);
 }
 function populate(config) {
@@ -176,8 +176,8 @@ function renderProgress(s) {
   if (known) bar.value = percent; else bar.removeAttribute('value');
   bar.hidden = !s.busy && !known;
   bar.classList.toggle('has-errors', !!p.failed || !!p.waiting);
-  $('progress-percent').textContent = known ? nf.format(percent) + '٪' : s.busy ? 'در حال آماده‌سازی…' : '';
-  $('progress-detail').textContent = (known ? `حجم ابر ${size(match.cloudBytes ?? match.matchedBytes ?? 0)} · محلی ${size(match.totalBytes||0)} · باقی‌مانده ${size(match.remainingBytes||0)}` : '') + (p.failed ? ` · ${nf.format(p.failed)} خطا` : '') + (p.waiting ? ` · ${nf.format(p.waiting)} در انتظار ادامه` : '');
+  $('progress-percent').textContent = known ? nf.format(Math.round(Math.min(100,percent)*100)/100) + '٪' : s.busy ? 'در حال آماده‌سازی…' : '';
+  $('progress-detail').textContent = (known ? `تطابق حجم ${Number.isFinite(match.bytePercent) ? nf.format(match.bytePercent)+'٪' : '—'} · تطابق فایل ${Number.isFinite(match.filePercent) ? nf.format(match.filePercent)+'٪' : '—'} · محلی: ${size(match.totalBytes||0)} · ابر: ${size(match.cloudBytes || 0)} · باقی‌مانده: ${size(match.remainingBytes||0)}` : '') + (p.failed ? ` · ${nf.format(p.failed)} خطا` : '') + (p.waiting ? ` · ${nf.format(p.waiting)} در انتظار ادامه` : '');
   const transfer = s.transfer || {};
   $('run-counts').innerHTML = `<span>ارسال‌شده: <b>${nf.format(s.uploaded)}</b></span><span>بدون تغییر: <b>${nf.format(s.skipped)}</b></span><span>حجم ثبت‌شده: <b>${size(s.bytes)}</b></span>${s.busy ? `<span>در حال ارسال: <b>${nf.format(transfer.activeFiles||0)} فایل</b></span><span>سرعت متوسط: <b>${size(transfer.bytesPerSecond||0)} / ثانیه</b></span><span>دادهٔ ارسال‌شدهٔ این اجرا: <b>${size(transfer.sentBytes||0)}</b></span>` : ''}`;
   const recovery = s.recovery || {};

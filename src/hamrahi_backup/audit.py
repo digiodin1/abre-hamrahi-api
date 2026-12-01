@@ -92,25 +92,44 @@ def folder_summaries(manager):
             if job['id'] in saved}
 
 
+def _ratio(local, cloud):
+    """Similarity of two non-negative totals, capped at 100%."""
+    largest = max(local, cloud)
+    return 100 * min(local, cloud) / largest if largest else 100.0
+
+
 def match_summary(manager, summaries):
+    """How closely the cloud copy matches the folders that must be synced.
+
+    Only files that are part of the sync count; excluded folders never drag
+    the figure down. The byte ratio alone hides a folder full of tiny missing
+    files, so the file ratio is measured too and the lower of the two is
+    reported. Extra copies in the cloud lower the figure as well, which keeps
+    it at or below 100% and makes a true mirror the only way to reach 100.
+    """
     jobs = [job for job in manager.config['folders'] if job['enabled']]
     observations = [summaries.get(job['id']) for job in jobs]
     known = bool(jobs) and all(item is not None and not item.get('scopeChanged')
                               and not item.get('sizeUnreadable') for item in observations)
-    total_bytes = sum(item.get('localTotalBytes', item.get('localBytes', 0)) for item in observations if item)
-    eligible_bytes = sum(item.get('localBytes', 0) for item in observations if item)
+    total_bytes = sum(item.get('localBytes', 0) for item in observations if item)
+    local_total = sum(item.get('localTotalBytes', item.get('localBytes', 0)) for item in observations if item)
     cloud_bytes = sum(item.get('cloudBytes', 0) for item in observations if item)
-    largest = max(total_bytes, cloud_bytes)
-    percent = (100 * min(total_bytes, cloud_bytes) / largest if largest else 100) if known else None
+    local_files = sum(item.get('localFiles', 0) for item in observations if item)
+    cloud_files = sum(item.get('cloudFiles', 0) for item in observations if item)
+    byte_percent = _ratio(total_bytes, cloud_bytes) if known else None
+    file_percent = _ratio(local_files, cloud_files) if known else None
+    percent = min(byte_percent, file_percent) if known else None
     stale = any(item.get('stale', True) for item in observations if item)
-    return {'percent': percent, 'complete': known and cloud_bytes == total_bytes,
+    return {'percent': percent, 'bytePercent': byte_percent, 'filePercent': file_percent,
+            'complete': bool(known and percent is not None and percent >= 100),
             'known': known, 'stale': stale, 'checking': False,
             'totalBytes': total_bytes, 'cloudBytes': cloud_bytes, 'matchedBytes': cloud_bytes,
-            'eligibleBytes': eligible_bytes, 'excludedBytes': max(0, total_bytes - eligible_bytes),
+            'localFiles': local_files, 'cloudFiles': cloud_files,
+            'eligibleBytes': total_bytes, 'excludedBytes': max(0, local_total - total_bytes),
             'remainingBytes': max(0, total_bytes - cloud_bytes),
             'extraBytes': max(0, cloud_bytes - total_bytes),
             'checkedAt': min((item['checkedAt'] for item in observations if item), default=None),
-            'scope': 'physical-folder-volume', 'assurance': 'volume-similarity'}
+            'scope': 'eligible-files', 'assurance': 'byte-and-file-ratio'}
 
 
 def folder_files(manager, data):
@@ -273,7 +292,17 @@ def capture_synced_folder(manager, config, job, paths, result, verified, layout=
     if parent is not None and layout is not None and not getattr(layout, 'degraded', True):
         remote = layout.file_map(parent)
     if remote is None:
-        remote, cloud_errors = remote_tree(manager, parent) if parent is not None else ({}, [])
+        try:
+            remote, cloud_errors = remote_tree(manager, parent) if parent is not None else ({}, [])
+        except BackupError as error:
+            # Files were already sent; only the read-back comparison is missing.
+            # Keep the previous audit row instead of reporting every file as absent.
+            message = ('فهرست ابری برای مقایسه در دسترس نبود؛ ارسال‌ها انجام شد ولی نتیجهٔ تطابق این اجرا ثبت نشد: '
+                       + str(error))
+            result.setdefault('warnings', []).append(message)
+            return {'run': result['id'], 'at': result['at'], 'checkedAt': now(), 'measuredAt': time.time_ns(),
+                    'assurance': 'listing-unavailable', 'complete': False, 'issues': 1,
+                    'skipReason': message} | (usage or local_usage(manager, root))
     result['errors'].extend(cloud_errors)
     with manager.db() as database:
         items = database.execute('SELECT path,status,size,error,remote_id FROM run_items WHERE run=?',

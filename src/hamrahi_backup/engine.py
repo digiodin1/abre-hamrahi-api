@@ -39,6 +39,11 @@ from . import updater
 
 API = 'https://abrehamrahi.ir/api/'
 DEFAULT_EXCLUDES = []
+# Transient provider failures must cost seconds, never a whole nightly window.
+TRANSIENT_STATUS = (429, 500, 502, 503, 504)
+TRANSIENT_RETRIES = 2
+OUTAGE_PAUSE_SECONDS = (20, 45, 90, 180)
+OUTAGE_MAX_PAUSES = 4
 
 
 class BackupError(Exception):
@@ -208,14 +213,25 @@ class HamrahiClient:
             (self.state_dir / 'session.bin').unlink(missing_ok=True)
 
     def _json(self, method, path, payload=None, auth=True, retry=True):
-        # Retry only reads. An ambiguous POST is never blindly replayed.
-        for attempt in range(3):
+        # Retry reads and the upload-allocation call, which only reserves a
+        # session. Any other POST may already have taken effect, so it is
+        # never replayed; the caller reconciles it by reading instead.
+        idempotent = method == 'GET' or path.split('?', 1)[0] == 'v2/flat/start-upload/'
+        for attempt in range(TRANSIENT_RETRIES + 1):
             try:
                 return self._json_once(method, path, payload, auth, retry)
             except BackupError as error:
-                if method != 'GET' or error.status not in (429, 502) or attempt == 2:
+                if not idempotent or error.status not in TRANSIENT_STATUS or attempt == TRANSIENT_RETRIES:
                     raise
                 time.sleep(attempt + 1)
+
+    def start_upload(self, size):
+        """Allocate an upload session, retrying only this idempotent step.
+
+        The signed upload itself is never replayed blindly; a lost answer here
+        only leaves an unused session behind, so repeating it is safe.
+        """
+        return self._json('POST', 'v2/flat/start-upload/', {'obj_size': size})
 
     def _json_once(self, method, path, payload=None, auth=True, retry=True, session=None):
         endpoint = path.split('?', 1)[0]
@@ -496,7 +512,7 @@ class HamrahiClient:
     def upload(self, path, name, parent, progress=lambda value: None, cancelled=lambda: None, replace=None):
         cancelled()
         size = path.stat().st_size
-        info = self._json('POST', 'v2/flat/start-upload/', {'obj_size': size})
+        info = self.start_upload(size)
         urls, chunk = info.get('signed_urls'), info.get('chunk_size')
         if (not isinstance(urls, list) or not urls or not isinstance(chunk, int) or chunk <= 0
                 or len(urls) != max(1, math.ceil(size / chunk)) or not info.get('key') or not info.get('upload_id')):
@@ -1007,6 +1023,21 @@ class BackupManager:
         with self.db() as db:
             db.execute('INSERT OR REPLACE INTO run_items VALUES (?,?,?,?,?,?)',
                        (run, str(path), status, size, error, remote_id))
+
+    def settle_pending(self, run, root, message):
+        """Defer rows a paused or aborted batch never reached.
+
+        Only paths under the finished folder are touched so the rows of a
+        folder that is still scanning stay untouched.
+        """
+        root = Path(root)
+        with self.db() as db:
+            rows = [[message, run, path] for (path,) in db.execute(
+                "SELECT path FROM run_items WHERE run=? AND status IN ('queued','processing')", (run,))
+                if within(Path(path), root)]
+            if rows:
+                db.executemany("UPDATE run_items SET status='deferred',error=? WHERE run=? AND path=?", rows)
+        return len(rows)
 
     @staticmethod
     def file_size(path):
@@ -1591,10 +1622,18 @@ class BackupManager:
                 listing_ready = True
                 if paths and not preview and not only_paths and hasattr(self.client, 'list_tree'):
                     self.update(phase='دریافت فهرست پوشهٔ ابری', current=job['path'])
-                    listing_ready = layout.prime(
-                        layout.parent(job, Path('inventory')),
-                        progress=lambda done, total: self.update(
-                            phase=f'دریافت فهرست ابری: صفحهٔ {done:,} از {total:,}', current=job['path']))
+                    # A listing hiccup used to degrade the whole night to
+                    # per-folder reads; give the bulk read a few fair chances.
+                    for attempt, delay in enumerate((0, *OUTAGE_PAUSE_SECONDS[:2])):
+                        if delay:
+                            time.sleep(delay)
+                        listing_ready = layout.prime(
+                            layout.parent(job, Path('inventory')),
+                            progress=lambda done, total: self.update(
+                                phase=f'دریافت فهرست ابری: صفحهٔ {done:,} از {total:,}', current=job['path']))
+                        if listing_ready:
+                            break
+                        self.update(phase='فهرست ابری ناقص بود؛ تلاش دوباره', current=job['path'])
                     if not listing_ready:
                         result.setdefault('warnings', []).append(
                             'فهرست یکجای ابر در این نوبت کامل نشد؛ ادامه با بررسی پوشه‌به‌پوشه انجام شد. ' +
@@ -1650,8 +1689,10 @@ class BackupManager:
                         'SELECT rel,sha,remote_id,remote_name,size FROM files WHERE job=?', (job['id'],))}
                     fingerprints = {row[0]: row[1:] for row in db.execute(
                         'SELECT rel,size,mtime,ctime,inode,sqlite_file FROM source_fingerprints WHERE job=?', (job['id'],))}
+                scanned_paths = paths
+                settled_files = 0
                 if metadata is not None:
-                    self.update(phase='اولویت‌بندی فایل‌های تازه و تغییرکرده', current=job['path'])
+                    self.update(phase='شناسایی فایل‌های همگام‌شده', current=job['path'])
                     def appears_current(path):
                         self.cancelled()
                         relative = path.relative_to(root).as_posix()
@@ -1660,7 +1701,41 @@ class BackupManager:
                         return bool(previous and not previous[4] and previous[:3] == metadata[path]
                                     and indexed_file and indexed_file[2] == path.name
                                     and cloud_by_path.get(relative) == (indexed_file[1], indexed_file[3]))
-                    paths.sort(key=appears_current)
+                    # Files that are already identical on both sides used to stay
+                    # in the transfer queue and were reported as deferred once the
+                    # night ran out, so every run rescanned the same backlog and
+                    # never reached the tail. Settle them in one pass up front.
+                    if (config['syncBehavior'] == 'mirror' and not config['verifyUploads']
+                            and result['trigger'] in ('change', 'schedule', 'daily')):
+                        keep, records, prints = [], [], []
+                        for path in paths:
+                            if not appears_current(path):
+                                keep.append(path)
+                                continue
+                            relative = path.relative_to(root).as_posix()
+                            indexed_file, previous = indexed[relative], fingerprints[relative]
+                            records.append((run, str(path), 'unchanged', indexed_file[3], '', indexed_file[1]))
+                            prints.append((job['id'], relative, *previous[:4], 0))
+                            if len(records) >= 4096:
+                                with self.db() as db:
+                                    db.executemany('INSERT OR REPLACE INTO run_items VALUES (?,?,?,?,?,?)', records)
+                                    db.executemany('INSERT OR REPLACE INTO source_fingerprints VALUES (?,?,?,?,?,?,?)', prints)
+                                settled_files += len(records)
+                                records.clear()
+                                prints.clear()
+                        if records:
+                            with self.db() as db:
+                                db.executemany('INSERT OR REPLACE INTO run_items VALUES (?,?,?,?,?,?)', records)
+                                db.executemany('INSERT OR REPLACE INTO source_fingerprints VALUES (?,?,?,?,?,?,?)', prints)
+                            settled_files += len(records)
+                        paths = keep
+                        if settled_files:
+                            result['unchanged'] += settled_files
+                            result['files'] += settled_files
+                            self.update(skipped=result['unchanged'],
+                                        phase=f'{settled_files:,} فایل از قبل یکسان بود؛ {len(paths):,} فایل در صف')
+                    if not settled_files:
+                        paths.sort(key=appears_current)
                     cloud_by_path.clear()
                 unchanged_records = []
                 fingerprint_records = []
@@ -1671,14 +1746,19 @@ class BackupManager:
                     unchanged_records.clear()
                     fingerprint_records.clear()
                 preparation_lock, result_lock, snapshot_lock = threading.Lock(), threading.Lock(), threading.Lock()
-                outage_lock, outage_failures = threading.Lock(), 0
-                batch_failed = threading.Event()
+                outage_failures, retry_paths, retry_attempts = 0, [], {}
+                # Files whose last write was never confirmed. Their folder is
+                # re-read from the service before the retry decides anything,
+                # so an upload that quietly landed is adopted, not repeated.
+                uncertain = set()
+                stop_batch = threading.Event()
                 def process_path(path):
                     nonlocal remaining, outage_failures
-                    if batch_failed.is_set():
+                    if stop_batch.is_set():
                         return
                     staged = Path(staging) / uuid.uuid4().hex
                     relative = path.relative_to(root)
+                    parent = None
                     self.cancelled()
                     self.update(phase='ساخت نسخهٔ موقت و محاسبهٔ هش', current=str(path), fileStage='snapshot')
                     try:
@@ -1699,7 +1779,7 @@ class BackupManager:
                         else:
                             for attempt in range(3):
                                 with snapshot_lock:
-                                    if batch_failed.is_set():
+                                    if stop_batch.is_set():
                                         return
                                     try:
                                         digest, size, mtime, is_sqlite = self.snapshot(path, staged)
@@ -1718,7 +1798,14 @@ class BackupManager:
                         if not preview and not fast:
                             with preparation_lock:
                                 parent = remote_parent(job, relative)
-                                if parent not in remote_cache:
+                                if (parent, filename) in uncertain:
+                                    # Our earlier write may have landed: re-read
+                                    # this one folder from the service so the
+                                    # retry adopts the object instead of
+                                    # sending a duplicate.
+                                    layout.forget(parent)
+                                    remote_cache[parent] = layout.listing(parent)
+                                elif parent not in remote_cache:
                                     remote_cache[parent] = layout.listing(parent)
                                 remote = layout.adopt_legacy(parent, filename, old, remote_cache[parent])
                                 if remote and old and old[1] == remote['id'] and old[0] != digest:
@@ -1737,8 +1824,19 @@ class BackupManager:
                                     if remote:
                                         remote_cache[parent][filename] = remote
                                         cloud_volume(int(remote['size']), 1)
+                                if remote and int(remote.get('size', -1)) != size:
+                                    if config['syncBehavior'] == 'mirror' and remote.get('key'):
+                                        # Mirror mode owns the cloud copy: replace a
+                                        # stale same-name object instead of failing
+                                        # this file on every single run.
+                                        # preparation_lock is already held here.
+                                        replacement = remote
+                                        remote_cache.get(parent, {}).pop(filename, None)
+                                        remote = None
+                                    else:
+                                        raise BackupError('نسخهٔ ابری هم‌نام با اندازهٔ ناسازگار وجود دارد: ' + str(relative))
                                 if remote:
-                                    if int(remote.get('size', -1)) != size or not remote.get('key'):
+                                    if not remote.get('key'):
                                         raise BackupError('نسخهٔ ابری هم‌نام با اندازهٔ ناسازگار وجود دارد: ' + str(relative))
                                     object_id, exists = remote['id'], True
                                     if (verify_existing and config['verifyUploads']) or not old or old[0] != digest or old[1] != object_id:
@@ -1746,10 +1844,11 @@ class BackupManager:
                                         from .audit import verify_object
                                         verify_object(self, object_id, digest, size, remote, reuse=True)
                                 if not remote:
-                                    if remaining is not None and size > remaining:
+                                    need = size - int(replacement['size']) if replacement else size
+                                    if remaining is not None and need > remaining:
                                         raise BackupError("ظرفیت باقی‌ماندهٔ حساب کافی نیست.", 413)
                                     if remaining is not None:
-                                        remaining -= size
+                                        remaining -= max(0, need)
                             if not remote:
                                 self.cancelled()
                                 self.update(phase='ارسال فایل', fileStage='upload')
@@ -1765,7 +1864,10 @@ class BackupManager:
                                     from .audit import verify_object
                                     verify_object(self, object_id, digest, size, uploaded)
                                 with preparation_lock:
-                                    remote_cache[parent][filename] = uploaded
+                                    # Another worker may have dropped this
+                                    # folder's cache after its own transient
+                                    # failure; recreate it instead of failing.
+                                    remote_cache.setdefault(parent, {})[filename] = uploaded
                         elif preview:
                             exists = bool(old and old[0] == digest)
                         with result_lock:
@@ -1801,8 +1903,7 @@ class BackupManager:
                             if len(result['samples']) < 100:
                                 result['samples'].append({'path': str(path), 'bytes': size, 'changed': not exists})
                             self.update(uploaded=result['uploaded'], skipped=result['unchanged'], bytes=result['bytes'])
-                            with outage_lock:
-                                outage_failures = 0
+                            outage_failures = 0
                     except (OSError, sqlite3.Error, BackupError) as error:
                         if isinstance(error, SyncWindowEnded) or self.stop.is_set():
                             raise
@@ -1813,24 +1914,51 @@ class BackupManager:
                                 result['deferred'] = result.get('deferred', 0) + 1
                             return
                         message = str(error) if isinstance(error, BackupError) else 'خواندن یا snapshot فایل ناموفق بود: ' + str(path)
-                        self.record_item(run, path, 'error', self.file_size(path), error=message)
-                        errors.append(message)
-                        self.update(errors=list(errors))
-                        if isinstance(error, BackupError):
-                            with outage_lock:
-                                if error.status in (502, 503, 504):
-                                    outage_failures += 1
-                                outage = outage_failures >= 8
-                            if error.status in (401, 429) or outage:
-                                batch_failed.set()
-                                raise
+                        status = error.status if isinstance(error, BackupError) else None
+                        retryable = False
+                        if status in TRANSIENT_STATUS:
+                            # The write may have landed even though the answer was
+                            # lost. Forget what we knew about this folder so the
+                            # retry reads it back and adopts our own object
+                            # instead of sending a second copy.
+                            with preparation_lock:
+                                if parent is not None:
+                                    uncertain.add((parent, path.name))
+                            with result_lock:
+                                attempts = retry_attempts.get(path, 0)
+                                if attempts < TRANSIENT_RETRIES:
+                                    retry_attempts[path] = attempts + 1
+                                    retry_paths.append(path)
+                                    retryable = True
+                                outage_failures += 1
+                                if outage_failures >= 8:
+                                    # The provider looks down as a whole: stop
+                                    # feeding new files and retry after a pause
+                                    # instead of failing the rest of the night.
+                                    stop_batch.set()
+                        if not retryable:
+                            self.record_item(run, path, 'error', self.file_size(path), error=message)
+                            with result_lock:
+                                errors.append(message)
+                            self.update(errors=list(errors))
+                        if status == 401:
+                            # An expired session needs the user; keep the pause
+                            # so the remaining files are deferred cleanly.
+                            stop_batch.set()
+                            raise
                     finally:
                         upload_progress(path, active=False)
                         staged.unlink(missing_ok=True)
-                try:
+
+                def run_pass(batch):
+                    nonlocal outage_failures
+                    outage_failures = 0
+                    stop_batch.clear()
                     with ThreadPoolExecutor(max_workers=config['uploadWorkers'], thread_name_prefix="cloud-file") as executor:
-                        remaining_paths, pending = iter(paths), set()
+                        remaining_paths, pending = iter(batch), set()
                         def submit_next():
+                            if stop_batch.is_set():
+                                return
                             candidate = next(remaining_paths, None)
                             if candidate is not None:
                                 pending.add(executor.submit(process_path, candidate))
@@ -1842,6 +1970,37 @@ class BackupManager:
                                 future.result()
                                 self.cancelled()
                                 submit_next()
+                    return list(remaining_paths)
+
+                try:
+                    batch, pauses = paths, 0
+                    while batch:
+                        rest = run_pass(batch)
+                        tripped = stop_batch.is_set()
+                        if not retry_paths and not rest:
+                            break
+                        if pauses >= OUTAGE_MAX_PAUSES:
+                            break
+                        if tripped:
+                            delay = OUTAGE_PAUSE_SECONDS[min(pauses, len(OUTAGE_PAUSE_SECONDS) - 1)]
+                            self.update(phase='سرویس ابر موقتاً پاسخ نمی‌دهد؛ توقف کوتاه و ادامهٔ خودکار',
+                                        fileStage=None)
+                            deadline = time.monotonic() + delay
+                            while time.monotonic() < deadline:
+                                self.cancelled()
+                                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                            pauses += 1
+                        batch = retry_paths + [path for path in rest if path not in retry_paths]
+                        retry_paths.clear()
+                        batch = [path for path in batch if retry_attempts.get(path, 0) <= TRANSIENT_RETRIES
+                                 and not self.stop.is_set()]
+                    deferred = self.settle_pending(
+                        run, root, 'سرویس ابر موقتاً پاسخ نداد؛ این فایل در ادامهٔ خودکار بررسی می‌شود.')
+                    if deferred:
+                        result['deferred'] = result.get('deferred', 0) + deferred
+                        result.setdefault('warnings', []).append(
+                            f'{deferred:,} فایل پس از چند تلاش به ادامهٔ خودکار سپرده شد؛ '
+                            'فایل‌های موفق قبلی دوباره ارسال نمی‌شوند.')
                 finally:
                     flush_unchanged()
                     if live_summary is not None:
@@ -1862,7 +2021,7 @@ class BackupManager:
                         prune_cloud(self, job, config, layout, run, result, source_identities.get(job['id']))
                     from .audit import capture_synced_folder
                     self.update(phase='اندازه‌گیری پوشهٔ محلی و ابری', current=job['path'], fileStage=None)
-                    summary = capture_synced_folder(self, config, job, paths, result,
+                    summary = capture_synced_folder(self, config, job, scanned_paths, result,
                                                     verify_existing and config['verifyUploads'],
                                                     layout=layout, usage=usage)
                     summary['excluded'] = excluded_count

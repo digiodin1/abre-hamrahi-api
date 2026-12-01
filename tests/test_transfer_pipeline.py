@@ -52,7 +52,10 @@ class TransferPipelineTests(unittest.TestCase):
             self.assertEqual(objects[f'{number}.txt']['data'], bytes([number]) * (number + 1))
         self.assertEqual(self.cloud.verifications, 0)
         self.assertEqual(self.manager.public()['syncMatch']['matchedBytes'], 36)
-        self.assertEqual(self.manager.public()['syncMatch']['assurance'], 'volume-similarity')
+        match = self.manager.public()['syncMatch']
+        self.assertEqual(match['assurance'], 'byte-and-file-ratio')
+        self.assertEqual(match['filePercent'], 100)
+        self.assertEqual(match['bytePercent'], 100)
 
     def test_completed_small_file_does_not_hide_large_remaining_file(self):
         (self.source / 'small.txt').write_bytes(b'x')

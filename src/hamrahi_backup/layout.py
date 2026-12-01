@@ -29,6 +29,14 @@ class CloudLayout:
         self.listings[parent] = dict(zip(names, items))
         return self.listings[parent]
 
+    def forget(self, parent):
+        """Drop a cached folder listing after an unconfirmed write.
+
+        A failed upload may still have landed in the cloud. Re-reading the
+        folder lets the retry adopt that object instead of sending a copy.
+        """
+        self.listings.pop(parent, None)
+
     def prime(self, parent, progress=None):
         """Warm one recursive listing so later lookups stay local.
 

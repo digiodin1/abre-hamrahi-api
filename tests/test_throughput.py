@@ -1,0 +1,234 @@
+"""Cloud hiccups must cost minutes, never a whole nightly window."""
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from hamrahi_backup import engine as cb
+from test_engine import FakeCloud
+
+
+class FlakyCloud(FakeCloud):
+    """Fails a fixed number of calls before behaving like the real service."""
+
+    def __init__(self):
+        super().__init__()
+        self.upload_failures = 0
+        self.tree_failures = 0
+        self.status = 502
+        self.upload_attempts = 0
+        self.tree_calls = 0
+
+    def upload(self, path, name, parent, progress=lambda x: None, **kwargs):
+        self.upload_attempts += 1
+        if self.upload_failures:
+            self.upload_failures -= 1
+            raise cb.BackupError('synthetic outage', self.status)
+        return super().upload(path, name, parent, progress, **kwargs)
+
+    def list_tree(self, parent, progress=None):
+        self.tree_calls += 1
+        if self.tree_failures:
+            self.tree_failures -= 1
+            raise cb.BackupError('synthetic listing outage', self.status)
+        items, pending = [], [parent]
+        while pending:
+            owner = pending.pop()
+            for item in list(self.objects.values()):
+                if item['parent'] == owner:
+                    items.append(dict(item))
+                    if not item.get('key'):
+                        pending.append(item['id'])
+        return items
+
+
+class SyncHarness(unittest.TestCase):
+    """Temporary folder, fake provider and a manager wired to it."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.base = Path(self.temp.name)
+        self.source = self.base / 'source'
+        self.source.mkdir()
+        self.cloud = FlakyCloud()
+        self.manager = cb.BackupManager(self.base, self.cloud)
+        self.manager.save_config(self.manager.config | {'settleSeconds': 0, 'verifyUploads': False,
+            'folders': [{'path': str(self.source), 'name': 'Source'}]})
+        self.pause = patch.object(cb, 'OUTAGE_PAUSE_SECONDS', (0, 0, 0, 0))
+        self.pause.start()
+
+    def tearDown(self):
+        self.pause.stop()
+        self.manager.close()
+        self.temp.cleanup()
+
+    def publish(self, count=3):
+        for number in range(count):
+            (self.source / f'file-{number}.txt').write_text('payload ' + str(number), encoding='utf-8')
+
+    def files(self):
+        return [item for item in self.cloud.objects.values() if item.get('key')]
+
+    def statuses(self):
+        run = self.manager.state['lastResult']['id']
+        with closing(sqlite3.connect(self.manager.state_dir / 'index.sqlite3')) as db:
+            return dict(db.execute('SELECT status,count(*) FROM run_items WHERE run=? GROUP BY status', (run,)))
+
+
+class ThroughputTests(SyncHarness):
+
+    def test_one_transient_error_never_ends_the_run_as_failed(self):
+        self.publish()
+        self.cloud.upload_failures = 1
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(result['uploaded'], 3)
+        self.assertEqual(result['errorCount'], 0)
+        self.assertEqual(len(self.files()), 3)
+
+    def test_short_outage_is_absorbed_by_retrying_the_same_file(self):
+        self.publish(4)
+        self.cloud.upload_failures = 6
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(result['uploaded'], 4)
+        self.assertEqual(len(self.files()), 4)
+
+    def test_retries_are_bounded_and_reported_once(self):
+        self.publish(2)
+        self.cloud.upload_failures = 1000
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['errorCount'], 2)
+        self.assertEqual(self.cloud.upload_attempts, 2 * (cb.TRANSIENT_RETRIES + 1))
+        self.assertEqual(self.files(), [])
+
+    def test_stopped_batch_never_leaves_files_queued_forever(self):
+        self.publish(12)
+        self.cloud.upload_failures = 10000
+        with patch.object(cb, 'OUTAGE_MAX_PAUSES', 1):
+            self.manager.sync()
+        statuses = self.statuses()
+        self.assertNotIn('queued', statuses)
+        self.assertNotIn('processing', statuses)
+        self.assertGreater(statuses.get('deferred', 0) + statuses.get('error', 0), 0)
+        self.cloud.upload_failures = 0
+        self.manager.sync()
+        self.assertTrue(self.manager.state['lastResult']['ok'])
+        self.assertEqual(self.manager.state['lastResult']['uploaded'], 12)
+
+    def test_listing_failure_is_retried_before_degrading(self):
+        self.publish()
+        self.cloud.tree_failures = 2
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertFalse([item for item in result.get('warnings', []) if 'فهرست یکجای ابر' in str(item)])
+        self.assertEqual(self.cloud.tree_calls, 3)
+
+    def test_empty_cloud_listing_is_not_treated_as_success_after_failures(self):
+        self.publish(1)
+        self.cloud.tree_failures = 99
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result.get('warnings'))
+        self.assertEqual(result['uploaded'], 1)
+
+    def test_already_matching_files_are_settled_without_a_second_listing(self):
+        self.publish(5)
+        self.manager.sync()
+        self.assertEqual(self.manager.state['lastResult']['uploaded'], 5)
+        uploads = self.cloud.uploads
+        listings = []
+        original = self.cloud.list_folder
+
+        def counting(parent=None, progress=None):
+            listings.append(parent)
+            return original(parent)
+
+        self.cloud.list_folder = counting
+        self.manager.state['trigger'] = 'daily'
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(result['uploaded'], 0)
+        self.assertEqual(result['deferred'], 0)
+        self.assertEqual(result['unchanged'], 5)
+        self.assertEqual(self.cloud.uploads, uploads)
+        # Only the root and job folder are resolved; nothing scales with files.
+        self.assertLessEqual(len(listings), 4)
+        self.assertEqual(self.statuses().get('unchanged'), 5)
+        self.assertNotIn('deferred', self.statuses())
+
+
+class MirrorReplacementTests(SyncHarness):
+    """A drifted cloud copy of the same name is replaced, never failed forever."""
+
+    def cloud_file(self, name):
+        return next(item for item in self.cloud.objects.values() if item['name'] == name)
+
+    def test_changed_file_replaces_the_same_name_object(self):
+        (self.source / 'report.txt').write_text('first', encoding='utf-8')
+        self.manager.sync()
+        original = self.cloud_file('report.txt')['id']
+        (self.source / 'report.txt').write_text('second version', encoding='utf-8')
+        self.manager.state['trigger'] = 'daily'
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(result['uploaded'], 1)
+        copies = [item for item in self.cloud.objects.values() if item['name'] == 'report.txt']
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0]['data'], b'second version')
+        self.assertIn(original, self.cloud.native_versions)
+        self.assertEqual(result['deferred'], 0)
+
+    def test_cloud_only_size_drift_is_repaired(self):
+        (self.source / 'report.txt').write_text('payload', encoding='utf-8')
+        self.manager.sync()
+        self.cloud_file('report.txt')['size'] = 999999
+        self.manager.state['trigger'] = 'daily'
+        self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(result['errorCount'], 0)
+        copies = [item for item in self.cloud.objects.values() if item['name'] == 'report.txt']
+        self.assertEqual(len(copies), 1)
+        self.assertEqual(copies[0]['size'], 7)
+        self.assertEqual(copies[0]['data'], b'payload')
+
+
+class StartUploadRetryTests(unittest.TestCase):
+    def setUp(self):
+        self.client = cb.HamrahiClient(Path(tempfile.mkdtemp()))
+
+    def test_transient_5xx_on_start_upload_is_safely_repeated(self):
+        calls = []
+        payload = {'signed_urls': ['https://x'], 'chunk_size': 1, 'key': 'k', 'upload_id': 'u'}
+
+        def fake(method, path, data, auth, retry, **kwargs):
+            calls.append(path)
+            if len(calls) < 3:
+                raise cb.BackupError('synthetic outage', 502)
+            return payload
+
+        with patch.object(self.client, '_json_once', side_effect=fake), patch.object(cb.time, 'sleep'):
+            self.assertEqual(self.client.start_upload(10), payload)
+        self.assertEqual(len(calls), 3)
+
+    def test_permanent_start_upload_error_is_not_repeated(self):
+        calls = []
+
+        def fake(method, path, data, auth, retry, **kwargs):
+            calls.append(path)
+            raise cb.BackupError('rejected', 400)
+
+        with patch.object(self.client, '_json_once', side_effect=fake), patch.object(cb.time, 'sleep'):
+            with self.assertRaises(cb.BackupError):
+                self.client.start_upload(10)
+        self.assertEqual(len(calls), 1)

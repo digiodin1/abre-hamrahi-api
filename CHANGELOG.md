@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.7.11 - 2026-12-01
+
+- Interrupted syncs now resume instead of restarting: a short provider outage pauses the run and the remaining files continue in the same pass, instead of triggering a fresh full rescan.
+- `start-upload` is retried on 429/500/502/503/504 like read requests; other writes are never replayed, so a retry cannot create duplicate objects.
+- A failed bulk listing is retried before falling back to per-folder listing, and the fallback no longer stays latched for the rest of the night.
+- Match percentage is computed from eligible bytes and files only (the lower of the two ratios, capped at 100), so exclusions no longer pull the gauge down and it cannot exceed 100%.
+- Leftover queued or processing rows are settled to deferred when a run ends, so the next run retries them instead of showing stale work.
+- The panel shows the real match percentage plus separate byte and file ratios.
+- Files already identical on both sides are settled in one batch before transfers start, so nightly runs no longer re-queue the same backlog and reach new files first.
+- Mirror mode replaces a same-name cloud object whose size differs instead of failing that file on every run; no duplicate object is created.
+- Shutdown waits at most 20 seconds for a stuck worker and then exits, so an upgrade or restart can never hang on the instance lock.
+
 ## 1.7.10 - 2026-11-29
 
 - A failed bulk listing no longer aborts the whole folder: listing pages are fetched with bounded retries and then reported as a warning, and the remaining files still upload.

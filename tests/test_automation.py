@@ -94,27 +94,18 @@ class AutomationTests(unittest.TestCase):
         self.engine.scheduler_tick()
         self.await_worker()
         state = self.engine.public()['state']
-        self.assertFalse(state['lastResult']['ok'])
-        self.assertEqual(state['recovery']['attempt'], 1)
-        self.assertEqual(state['progress']['totalBytes'], 45)
-        self.assertEqual(state['progress']['failed'], 1)
-        self.assertLess(state['progress']['percent'], 100)
-        self.assertEqual(state['progress']['successful'] + state['progress']['failed'] + state['progress']['waiting'], 3)
-        rows = self.engine.items({'run': state['lastResult']['id'], 'failedOnly': True})['items']
-        self.assertEqual(next(row['status'] for row in rows if Path(row['path']).name == 'b.txt'), 'error')
-        self.assertTrue(all('HTTP 500' in row['error'] for row in rows))
-        pending_path = rows[0]['path']
-        self.engine.selected_item({'run': state['lastResult']['id'], 'path': pending_path}, require_error=True)
-        self.make_due()
-        self.engine.scheduler_tick()
-        self.await_worker()
-        state = self.engine.public()['state']
-        self.assertTrue(state['lastResult']['ok'])
-        self.assertEqual(state['progress']['percent'], 100)
+        # A lost answer is not a lost file: the retry reads the folder back,
+        # adopts the object that did land, and finishes the run cleanly.
+        self.assertTrue(state['lastResult']['ok'], state['lastResult']['errors'])
         self.assertEqual(state['recovery']['attempt'], 0)
+        self.assertEqual(state['progress']['totalBytes'], 45)
+        self.assertEqual(state['progress']['failed'], 0)
+        self.assertEqual(state['progress']['percent'], 100)
+        rows = self.engine.items({'run': state['lastResult']['id'], 'failedOnly': True})['items']
+        self.assertEqual(rows, [])
         files = [obj for obj in self.fake.objects.values() if obj.get('key') and not obj['name'].startswith('_manifest')]
         self.assertCountEqual([obj['name'] for obj in files], ['a.txt', 'b.txt', 'c.txt'])
-        self.assertIn(state['lastResult']['uploaded'], (0, 1))
+        self.assertEqual(len(files), 3)
 
     def test_change_during_upload_remains_pending_for_another_run(self):
         target = self.source / 'hello.txt'
