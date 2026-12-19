@@ -1693,19 +1693,23 @@ class BackupManager:
                 settled_files = 0
                 if metadata is not None:
                     self.update(phase='شناسایی فایل‌های همگام‌شده', current=job['path'])
-                    def appears_current(path):
+                    def local_match(path):
                         self.cancelled()
                         relative = path.relative_to(root).as_posix()
                         previous = fingerprints.get(relative)
                         indexed_file = indexed.get(relative)
-                        return bool(previous and not previous[4] and previous[:3] == metadata[path]
-                                    and indexed_file and indexed_file[2] == path.name
-                                    and cloud_by_path.get(relative) == (indexed_file[1], indexed_file[3]))
+                        if (previous and not previous[4] and previous[:3] == metadata[path]
+                                and indexed_file and indexed_file[2] == path.name):
+                            return relative, indexed_file
+
+                    def appears_current(path):
+                        match = local_match(path)
+                        return bool(match and cloud_by_path.get(match[0]) == (match[1][1], match[1][3]))
                     # Files that are already identical on both sides used to stay
                     # in the transfer queue and were reported as deferred once the
                     # night ran out, so every run rescanned the same backlog and
                     # never reached the tail. Settle them in one pass up front.
-                    if (config['syncBehavior'] == 'mirror' and not config['verifyUploads']
+                    if (listing_ready and config['syncBehavior'] == 'mirror' and not config['verifyUploads']
                             and result['trigger'] in ('change', 'schedule', 'daily')):
                         keep, records, prints = [], [], []
                         for path in paths:
@@ -1734,7 +1738,9 @@ class BackupManager:
                             result['files'] += settled_files
                             self.update(skipped=result['unchanged'],
                                         phase=f'{settled_files:,} فایل از قبل یکسان بود؛ {len(paths):,} فایل در صف')
-                    if not settled_files:
+                    if not listing_ready:
+                        paths.sort(key=lambda path: local_match(path) is not None)
+                    elif not settled_files:
                         paths.sort(key=appears_current)
                     cloud_by_path.clear()
                 unchanged_records = []

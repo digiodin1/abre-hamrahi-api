@@ -165,6 +165,21 @@ class ThroughputTests(SyncHarness):
         self.assertEqual(self.statuses().get('unchanged'), 5)
         self.assertNotIn('deferred', self.statuses())
 
+    def test_daily_fallback_prioritizes_small_new_file_and_still_checks_old_files(self):
+        old = self.source / 'old.txt'
+        old.write_bytes(b'old content' * 20)
+        self.manager.sync()
+        prior = self.files()[0]
+        del self.cloud.objects[prior['id']]
+        (self.source / 'new.txt').write_bytes(b'new')
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 1})
+        self.manager.state['trigger'] = 'daily'
+        self.cloud.tree_failures = 99
+        with patch.object(self.cloud, 'upload', wraps=self.cloud.upload) as upload:
+            self.manager.sync()
+        self.assertEqual([call.args[1] for call in upload.call_args_list], ['new.txt', 'old.txt'])
+        self.assertEqual(self.manager.state['lastResult']['uploaded'], 2)
+
 
 class MirrorReplacementTests(SyncHarness):
     """A drifted cloud copy of the same name is replaced, never failed forever."""

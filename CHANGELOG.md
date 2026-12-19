@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.12 - 2026-12-19
+
+- Keep new and changed files first during Windows nightly sync even if the provider's recursive listing fails. Previously indexed files still require a cloud check.
+
 ## 1.7.11 - 2026-12-01
 
 - Interrupted syncs now resume instead of restarting: a short provider outage pauses the run and the remaining files continue in the same pass, instead of triggering a fresh full rescan.
