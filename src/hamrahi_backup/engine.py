@@ -1114,7 +1114,9 @@ class BackupManager:
 
     def finish_result(self, result):
         result['completedAt'] = now()
-        result['ok'] = not result['errors'] and not result.get('windowEnded', False)
+        result['ok'] = (not result['errors'] and not result.get('windowEnded', False)
+                        and (result.get('trigger') != 'daily'
+                             or set(result.get('jobs', [])) <= set(result.get('completedJobs', []))))
         result['errorCount'] = len(result['errors'])
         self.compact_result(result, True)
         with self.lock:
@@ -1152,12 +1154,15 @@ class BackupManager:
                 draft.unlink(missing_ok=True)
                 return
             message = 'اجرای قبلی پیش از پایان قطع شد؛ فایل‌های باقی‌مانده نیاز به تلاش مجدد دارند.'
+            daily = result.get('trigger') == 'daily'
             with self.db() as db:
-                db.execute("UPDATE run_items SET status='error',error=? WHERE run=? AND status IN ('queued','processing')", (message, run))
+                db.execute("UPDATE run_items SET status=?,error=? WHERE run=? AND status IN ('queued','processing')",
+                           ('deferred' if daily else 'error', message, run))
                 rows = db.execute('SELECT status,size FROM run_items WHERE run=?', (run,)).fetchall()
             result.update(uploaded=sum(s in ('ok', 'preview') for s, _ in rows),
                           unchanged=sum(s == 'unchanged' for s, _ in rows),
-                          files=sum(s != 'error' for s, _ in rows),
+                          files=sum(s not in ('error', 'deferred') for s, _ in rows),
+                          deferred=sum(s == 'deferred' for s, _ in rows),
                           bytes=sum(n for s, n in rows if s in ('ok', 'preview')),
                           errors=[message])
             self.finish_result(result)
@@ -1250,7 +1255,9 @@ class BackupManager:
                     continue
                 daily_time = job.get('dailyTime', '02:00')
                 saved = previous.get(job['id'])
-                deadline = saved[1] if saved and saved[0] == daily_time else self.next_daily_run(daily_time)
+                active, start, _ = self.in_daily_window(job)
+                deadline = (saved[1] if saved and saved[0] == daily_time
+                            else start if active else self.next_daily_run(daily_time))
                 schedules[job['id']] = deadline
                 db.execute('INSERT OR REPLACE INTO folder_schedules VALUES (?,?,?)',
                            (job['id'], daily_time, deadline))
@@ -1362,14 +1369,15 @@ class BackupManager:
                         elif message not in failed['errors']:
                             failed['errors'].append(message)
                         with self.db() as db:
-                            transient = isinstance(error, BackupError) and error.status in (429, 502, 503, 504)
+                            transient = isinstance(error, BackupError) and error.status in TRANSIENT_STATUS
                             if window_ended:
                                 update = db.execute("UPDATE run_items SET status='deferred',error=? WHERE run=? AND status IN ('queued','processing')",
                                                     (message, failed['id']))
-                                failed['deferred'] = update.rowcount
+                                failed['deferred'] = failed.get('deferred', 0) + update.rowcount
                             elif transient:
-                                db.execute("UPDATE run_items SET status='deferred',error=? WHERE run=? AND status='queued'",
-                                           ('این فایل هنوز بررسی نشده؛ در انتظار ادامه پس از رفع خطای سرویس. علت: ' + message, failed['id']))
+                                update = db.execute("UPDATE run_items SET status='deferred',error=? WHERE run=? AND status='queued'",
+                                                    ('این فایل هنوز بررسی نشده؛ در انتظار ادامه پس از رفع خطای سرویس. علت: ' + message, failed['id']))
+                                failed['deferred'] = failed.get('deferred', 0) + update.rowcount
                             db.execute("UPDATE run_items SET status='error',error=? WHERE run=? AND status IN ('queued','processing')",
                                        (message, failed['id']))
                         self.finish_result(failed)
@@ -1402,8 +1410,14 @@ class BackupManager:
                             self.retry_at = time.time() + min(300, 5 * 2 ** (self.retry_attempt - 1))
                     self.state.update(busy=False, current='')
                     self._refresh_automation()
-                self.work_lock.release()
-        threading.Thread(target=worker, daemon=True, name='cloud-backup').start()
+        def run_worker():
+            try:
+                worker()
+            finally:
+                with self.lock:
+                    self.state.update(busy=False, current='')
+                    self.work_lock.release()
+        threading.Thread(target=run_worker, daemon=True, name='cloud-backup').start()
         return {'started': True}
 
     def cancelled(self):
@@ -1604,6 +1618,7 @@ class BackupManager:
             result['excluded'] += len(skips)
             paths.sort(key=lambda path: -metadata[path][0])
             jobs.append((job, paths, len(skips), empty_directories, len(result['errors']) > scan_errors_before,
+                         len(deferred),
                          metadata if prioritize_transfers else None, sum(info[0] for info in metadata.values())))
         if only_paths and not any(paths for _, paths, *_ in jobs) and not result['errors']:
             raise BackupError('فایل انتخابی پیش از تلاش مجدد حذف یا جابه‌جا شده است.')
@@ -1617,8 +1632,9 @@ class BackupManager:
         with self.db(), tempfile.TemporaryDirectory(prefix='staging-', dir=self.state_dir) as staging:
             staged = Path(staging) / 'file'
             manifests = []
-            for job, paths, excluded_count, empty_directories, scan_failed, metadata, local_bytes in jobs:
+            for job, paths, excluded_count, empty_directories, scan_failed, scan_deferred, metadata, local_bytes in jobs:
                 job_errors_before = len(result['errors'])
+                job_deferred_before = result.get('deferred', 0) - scan_deferred
                 listing_ready = True
                 if paths and not preview and not only_paths and hasattr(self.client, 'list_tree'):
                     self.update(phase='دریافت فهرست پوشهٔ ابری', current=job['path'])
@@ -1626,7 +1642,10 @@ class BackupManager:
                     # per-folder reads; give the bulk read a few fair chances.
                     for attempt, delay in enumerate((0, *OUTAGE_PAUSE_SECONDS[:2])):
                         if delay:
-                            time.sleep(delay)
+                            deadline = time.monotonic() + delay
+                            while time.monotonic() < deadline:
+                                self.cancelled()
+                                time.sleep(min(1, max(0, deadline - time.monotonic())))
                         listing_ready = layout.prime(
                             layout.parent(job, Path('inventory')),
                             progress=lambda done, total: self.update(
@@ -2000,6 +2019,7 @@ class BackupManager:
                         retry_paths.clear()
                         batch = [path for path in batch if retry_attempts.get(path, 0) <= TRANSIENT_RETRIES
                                  and not self.stop.is_set()]
+                    flush_unchanged()
                     deferred = self.settle_pending(
                         run, root, 'سرویس ابر موقتاً پاسخ نداد؛ این فایل در ادامهٔ خودکار بررسی می‌شود.')
                     if deferred:
@@ -2021,7 +2041,17 @@ class BackupManager:
                             result['errors'].append(str(error))
                             self.record_item(run, directory, 'error', error=str(error))
                 if not preview and not only_paths:
+                    no_pending = result.get('deferred', 0) == job_deferred_before
+                    if (not listing_ready and no_pending and not scan_failed
+                            and len(result['errors']) == job_errors_before
+                            and config['syncBehavior'] == 'mirror'):
+                        try:
+                            listing_ready = layout.file_map(
+                                layout.parent(job, Path('inventory')), fetch_missing=True) is not None
+                        except BackupError:
+                            self.cancelled()
                     if (config['syncBehavior'] == 'mirror' and not scan_failed and listing_ready
+                            and no_pending
                             and len(result['errors']) == job_errors_before):
                         from .mirror import prune_cloud
                         prune_cloud(self, job, config, layout, run, result, source_identities.get(job['id']))
@@ -2036,7 +2066,9 @@ class BackupManager:
                                    (json.dumps(summary), job['id']))
                     with self.lock:
                         self.live_folder_stats.pop(job['id'], None)
+                    listing_ready = summary['complete']
                 complete = (not scan_failed and listing_ready
+                            and result.get('deferred', 0) == job_deferred_before
                             and len(result['errors']) == job_errors_before)
                 if not preview and config['syncBehavior'] == 'mirror':
                     if complete:

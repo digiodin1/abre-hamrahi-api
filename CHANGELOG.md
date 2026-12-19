@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.7.13 - 2026-12-19
+
+- Retry incomplete nightly jobs in their configured window, including files that were still changing. Recover interrupted nightly items as deferred.
+- Finish cloud comparison using individual folder listings if recursive listing is unavailable. Do not mark a nightly run complete until its remaining files are confirmed.
+- Start a newly configured overnight job in the current window when it is already open.
+
 ## 1.7.12 - 2026-12-19
 
 - Keep new and changed files first during Windows nightly sync even if the provider's recursive listing fails. Previously indexed files still require a cloud check.

@@ -284,25 +284,24 @@ def local_usage(manager, root):
 
 def capture_synced_folder(manager, config, job, paths, result, verified, layout=None, usage=None):
     root = Path(job['path'])
-    remote_root = exact_folder(manager, None, config['remoteRoot'])
-    parent = exact_folder(manager, remote_root, job['name']) if remote_root is not None else None
-    # Reuse the tree the sync already downloaded instead of listing the whole
-    # folder a second time.
-    remote, cloud_errors = None, []
-    if parent is not None and layout is not None and not getattr(layout, 'degraded', True):
-        remote = layout.file_map(parent)
-    if remote is None:
-        try:
+    cloud_errors = []
+    try:
+        if layout is not None:
+            remote = layout.file_map(layout.parent(job, Path('inventory')), fetch_missing=True)
+            if remote is None:
+                raise BackupError('ساختار فهرست ابر کامل یا معتبر نیست.', 503)
+        else:
+            remote_root = exact_folder(manager, None, config['remoteRoot'])
+            parent = exact_folder(manager, remote_root, job['name']) if remote_root is not None else None
             remote, cloud_errors = remote_tree(manager, parent) if parent is not None else ({}, [])
-        except BackupError as error:
-            # Files were already sent; only the read-back comparison is missing.
-            # Keep the previous audit row instead of reporting every file as absent.
-            message = ('فهرست ابری برای مقایسه در دسترس نبود؛ ارسال‌ها انجام شد ولی نتیجهٔ تطابق این اجرا ثبت نشد: '
-                       + str(error))
-            result.setdefault('warnings', []).append(message)
-            return {'run': result['id'], 'at': result['at'], 'checkedAt': now(), 'measuredAt': time.time_ns(),
-                    'assurance': 'listing-unavailable', 'complete': False, 'issues': 1,
-                    'skipReason': message} | (usage or local_usage(manager, root))
+    except BackupError as error:
+        manager.cancelled()
+        message = ('فهرست ابری برای مقایسه در دسترس نبود؛ ارسال‌ها انجام شد ولی نتیجهٔ تطابق این اجرا ثبت نشد: '
+                   + str(error))
+        result.setdefault('warnings', []).append(message)
+        return {'run': result['id'], 'at': result['at'], 'checkedAt': now(), 'measuredAt': time.time_ns(),
+                'assurance': 'listing-unavailable', 'complete': False, 'issues': 1,
+                'skipReason': message} | (usage or local_usage(manager, root))
     result['errors'].extend(cloud_errors)
     with manager.db() as database:
         items = database.execute('SELECT path,status,size,error,remote_id FROM run_items WHERE run=?',
@@ -348,7 +347,7 @@ def capture_synced_folder(manager, config, job, paths, result, verified, layout=
                'localFiles': len(rows), 'cloudFiles': len(remote), 'verifiedFiles': confirmed,
                'verifiedBytes': confirmed_bytes, 'issues': len(rows) - waiting - confirmed + len(cloud_errors),
                'excluded': 0, 'cloudExtras': len(set(remote) - {row[1] for row in rows}),
-                'complete': (not cloud_errors and confirmed + waiting == len(rows)
+                'complete': (not cloud_errors and confirmed == len(rows)
                             and len(paths) == len(rows))} | usage
     with manager.db() as database:
         database.execute('DELETE FROM audit_files WHERE job=?', (job['id'],))

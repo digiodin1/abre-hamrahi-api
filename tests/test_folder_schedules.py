@@ -3,9 +3,10 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
-from hamrahi_backup.engine import BackupError, BackupManager
+from hamrahi_backup.engine import BackupError, BackupManager, atomic_json, now
 from test_engine import FakeCloud
 
 
@@ -26,6 +27,11 @@ class FolderScheduleTests(unittest.TestCase):
             'folders': [{'path': str(self.instant)},
                         {'path': str(self.daily), 'syncMode': 'daily', 'dailyTime': '03:15', 'dailyEndTime': '03:15'}]})
         self.instant_id, self.daily_id = [job['id'] for job in self.manager.config['folders']]
+        deadline = self.manager.next_daily_run('03:15')
+        self.manager.folder_schedules[self.daily_id] = deadline
+        with self.manager.db() as database:
+            database.execute('UPDATE folder_schedules SET next_run=? WHERE job=?',
+                             (deadline, self.daily_id))
 
     def tearDown(self):
         self.manager.close()
@@ -217,6 +223,62 @@ class FolderScheduleTests(unittest.TestCase):
                          (current + timedelta(days=1)).timestamp())
         before = current - timedelta(seconds=1)
         self.assertEqual(self.manager.next_daily_run('03:15', before.timestamp()), current.timestamp())
+
+    def test_new_schedule_during_overnight_window_runs_that_night(self):
+        start = (datetime.now() + timedelta(days=1)).replace(hour=22, minute=2, second=0, microsecond=0)
+        instant = (start + timedelta(hours=3)).timestamp()
+        folder = self.manager.config['folders'][1] | {'dailyTime': '22:02', 'dailyEndTime': '05:00'}
+        with patch('hamrahi_backup.engine.time.time', return_value=instant):
+            self.manager.save_config(self.manager.config | {'folders': [folder]})
+            self.assertEqual(self.manager.folder_schedules[self.daily_id], start.timestamp())
+            self.manager.scheduler_tick()
+            self.wait()
+        self.assertEqual(self.payloads(), [b'daily payload'])
+
+    def test_daily_run_with_a_changing_file_stays_due_and_retries(self):
+        self.daily_due()
+        original = self.manager.walk
+
+        def walk(root, *args, **kwargs):
+            if root.name == self.daily.name:
+                kwargs['deferred'].append(self.daily / 'daily.txt')
+                return iter(())
+            return original(root, *args, **kwargs)
+
+        with patch.object(self.manager, 'walk', side_effect=walk):
+            self.manager.scheduler_tick()
+            self.wait()
+        result = self.manager.state['lastResult']
+        self.assertFalse(result['ok'], result)
+        self.assertEqual(self.manager.state['lastResult']['deferred'], 1)
+        self.assertLess(self.manager.folder_schedules[self.daily_id], time.time())
+        self.assertGreater(self.manager.daily_retries[self.daily_id][0], time.time())
+        self.manager.daily_retries.clear()
+        self.manager.scheduler_tick()
+        self.wait()
+        self.assertEqual(self.payloads(), [b'daily payload'])
+        self.assertTrue(self.manager.state['lastResult']['ok'])
+
+    def test_restart_recovers_pending_daily_items_and_resumes_without_resending(self):
+        self.daily_due()
+        self.manager.sync(only_jobs={self.daily_id})
+        (self.daily / 'pending.txt').write_bytes(b'pending')
+        run = uuid.uuid4().hex
+        atomic_json(self.manager.state_dir / 'active-run.json', {
+            'id': run, 'at': now(), 'preview': False, 'trigger': 'daily', 'jobs': [self.daily_id],
+            'errors': [], 'samples': [], 'manifests': [],
+        })
+        self.manager.record_item(run, self.daily / 'pending.txt', 'processing', 7)
+        self.manager.close()
+        self.manager = BackupManager(self.base, self.cloud)
+        self.assertEqual(self.manager.state['lastResult']['deferred'], 1)
+        self.manager.scheduler_tick()
+        self.wait()
+        self.assertCountEqual(self.payloads(), [b'daily payload', b'pending'])
+        self.assertEqual(self.cloud.uploads, 2)
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], {key: result.get(key) for key in
+                                      ('trigger', 'jobs', 'completedJobs', 'warnings', 'errors', 'deferred')})
 
     def test_scheduled_window_opens_at_configured_minute_and_stays_closed_after_end(self):
         job = self.manager.config['folders'][1]

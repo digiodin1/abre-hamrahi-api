@@ -80,24 +80,28 @@ class CloudLayout:
         self.listings.update(groups)
         return True
 
-    def file_map(self, parent):
-        """Relative path -> cloud item for a primed tree, or None when unsure."""
-        if self.degraded or parent not in self.listings:
-            return None
-        result, pending, seen = {}, [(parent, '')], set()
+    def file_map(self, parent, fetch_missing=False):
+        """Return a complete file map, reusing individual folder listings."""
+        result, pending, seen = {}, [(parent, '', 0)], set()
         while pending:
-            owner, prefix = pending.pop(0)
-            if owner in seen or len(seen) > 4096:
+            self.cancelled()
+            owner, prefix, depth = pending.pop()
+            if owner in seen or depth > 128 or len(seen) >= 100000:
                 return None
             seen.add(owner)
-            for name, item in self.listings.get(owner, {}).items():
+            listing = self.listing(owner) if fetch_missing else self.listings.get(owner)
+            if listing is None:
+                return None
+            for name, item in listing.items():
+                if not name or name in ('.', '..') or '/' in name or '\\' in name:
+                    return None
                 if item.get('key'):
                     size = item.get('size')
                     if type(size) is not int or size < 0:
                         return None
                     result[prefix + name] = item
                 else:
-                    pending.append((item['id'], prefix + name + '/'))
+                    pending.append((item['id'], prefix + name + '/', depth + 1))
         return result
 
     def folder(self, name, parent, legacy=None):

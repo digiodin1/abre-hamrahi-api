@@ -248,13 +248,13 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(summary['complete'])
         self.assertEqual(summary['issues'], 0)
 
-    def test_deferred_files_keep_the_folder_complete(self):
+    def test_deferred_files_keep_the_folder_incomplete(self):
         (self.source / 'a.txt').write_text('a')
         with patch.object(self.engine, 'snapshot', side_effect=cb.FileChanged(self.source / 'a.txt')), \
                 patch.object(cb.time, 'sleep'):
             self.engine.sync()
         summary = self.engine.public()['folderStats'][self.engine.config['folders'][0]['id']]
-        self.assertTrue(summary['complete'])
+        self.assertFalse(summary['complete'])
         self.assertEqual(summary['issues'], 0)
 
 

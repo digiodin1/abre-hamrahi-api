@@ -179,6 +179,9 @@ class ThroughputTests(SyncHarness):
             self.manager.sync()
         self.assertEqual([call.args[1] for call in upload.call_args_list], ['new.txt', 'old.txt'])
         self.assertEqual(self.manager.state['lastResult']['uploaded'], 2)
+        self.assertEqual(self.manager.state['lastResult']['completedJobs'],
+                         self.manager.state['lastResult']['jobs'])
+        self.assertTrue(self.manager.state['lastResult']['ok'])
 
 
 class MirrorReplacementTests(SyncHarness):
