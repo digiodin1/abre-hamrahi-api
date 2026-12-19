@@ -76,8 +76,9 @@ class ResilienceTests(unittest.TestCase):
         self.engine.sync()
         obj = self.files()[0]
         self.fake.objects[999] = obj | {'id': 999}
-        with self.assertRaises(cb.BackupError):
-            self.engine.sync()
+        self.engine.sync()
+        self.assertFalse(self.engine.state['lastResult']['ok'])
+        self.assertEqual({item['id'] for item in self.files()}, {obj['id'], 999})
 
     def test_quota_exhaustion_never_indexes_a_file(self):
         (self.source / 'hello.txt').write_text('one')
@@ -194,8 +195,15 @@ class ProtocolTests(unittest.TestCase):
         public = [(None, None, None, None, ('93.184.216.34', 443))]
         private = [(None, None, None, None, ('127.0.0.1', 443))]
         with patch.object(cb.socket, 'getaddrinfo', side_effect=[public, private]):
-            with self.assertRaises(cb.BackupError):
+            with self.assertRaises(cb.BackupError) as raised:
                 cb.check_transfer_url('https://storage.example/x')
+        self.assertNotIn(raised.exception.status, cb.TRANSIENT_STATUS)
+
+    def test_transfer_dns_lookup_failure_is_retryable(self):
+        with patch.object(cb.socket, 'getaddrinfo', side_effect=cb.socket.gaierror('temporary DNS failure')):
+            with self.assertRaises(cb.BackupError) as raised:
+                cb.check_transfer_url('https://storage.example/x')
+        self.assertIn(raised.exception.status, cb.TRANSIENT_STATUS)
 
     def test_cli_version_does_not_access_account(self):
         with self.assertRaises(SystemExit) as result:

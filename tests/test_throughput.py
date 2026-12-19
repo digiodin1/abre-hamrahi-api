@@ -190,6 +190,29 @@ class MirrorReplacementTests(SyncHarness):
     def cloud_file(self, name):
         return next(item for item in self.cloud.objects.values() if item['name'] == name)
 
+    def test_duplicate_cloud_name_only_blocks_the_affected_file(self):
+        for use_bulk_listing in (True, False):
+            with self.subTest(bulk=use_bulk_listing):
+                self.cloud.objects.clear()
+                self.cloud.tree_failures = 0 if use_bulk_listing else 99
+                self.publish(3)
+                self.manager.sync()
+                original = self.cloud_file('file-0.txt')
+                duplicate_id = self.cloud.next_id
+                self.cloud.next_id += 1
+                self.cloud.objects[duplicate_id] = dict(original, id=duplicate_id, data=b'remote edit')
+                (self.source / 'file-0.txt').write_bytes(b'cannot replace an ambiguous object')
+                (self.source / 'file-1.txt').write_bytes(b'new local content')
+                (self.source / 'file-2.txt').unlink()
+                self.manager.state['trigger'] = 'daily'
+                self.manager.sync()
+                self.assertEqual(self.cloud_file('file-1.txt')['data'], b'new local content')
+                self.assertIn(duplicate_id, self.cloud.objects)
+                self.assertEqual(self.cloud.objects[original['id']], original)
+                self.assertTrue(self.cloud_file('file-2.txt'))
+                self.assertFalse(self.manager.state['lastResult']['ok'])
+                self.assertEqual(self.manager.state['lastResult']['errorCount'], 1)
+
     def test_changed_file_replaces_the_same_name_object(self):
         (self.source / 'report.txt').write_text('first', encoding='utf-8')
         self.manager.sync()

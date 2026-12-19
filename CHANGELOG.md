@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.14 - 2026-12-19
+
+- Isolate conflicting cloud names so unaffected files can sync, while suppressing cloud cleanup and full completion when the inventory is ambiguous.
+- Retry temporary DNS lookup failures during transfer without relaxing destination validation.
+
 ## 1.7.13 - 2026-12-19
 
 - Retry incomplete nightly jobs in their configured window, including files that were still changing. Recover interrupted nightly items as deferred.

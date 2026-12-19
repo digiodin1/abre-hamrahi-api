@@ -14,19 +14,32 @@ class CloudLayout:
         self.error, self.sanitize, self.cancelled = error, sanitize, cancelled
         self.cache = {}
         self.listings = {}
+        self.conflicts = {}
         self.degraded = False
         self.last_error = None
         self.verifier = verifier or (lambda item, digest, size: self.client.verify(
             item['id'], digest, size, cancelled=self.cancelled))
 
-    def listing(self, parent):
-        if parent in self.listings:
-            return self.listings[parent]
-        items = self.client.list_folder(parent)
-        names = [x['name'] for x in items]
-        if len(names) != len(set(names)):
+    def unique_names(self, items):
+        unique, conflicts = {}, set()
+        for item in items:
+            name = item['name']
+            if name in unique:
+                del unique[name]
+                conflicts.add(name)
+            elif name not in conflicts:
+                unique[name] = item
+        return unique, conflicts
+
+    def check_names(self, parent, *names):
+        if self.conflicts.get(parent, set()).intersection(names):
             raise self.error('نام تکراری در پوشهٔ ابری وجود دارد؛ انتخاب خودکار امن نیست.')
-        self.listings[parent] = dict(zip(names, items))
+
+    def listing(self, parent, allow_conflicts=False):
+        if parent not in self.listings:
+            self.listings[parent], self.conflicts[parent] = self.unique_names(self.client.list_folder(parent))
+        if not allow_conflicts and self.conflicts.get(parent):
+            raise self.error('نام تکراری در پوشهٔ ابری وجود دارد؛ انتخاب خودکار امن نیست.')
         return self.listings[parent]
 
     def forget(self, parent):
@@ -36,6 +49,9 @@ class CloudLayout:
         folder lets the retry adopt that object instead of sending a copy.
         """
         self.listings.pop(parent, None)
+        self.conflicts.pop(parent, None)
+        for key in [key for key in self.cache if key[0] == parent]:
+            del self.cache[key]
 
     def prime(self, parent, progress=None):
         """Warm one recursive listing so later lookups stay local.
@@ -55,21 +71,20 @@ class CloudLayout:
             # Only the subtree under ``parent`` matters. A recursive listing may
             # also carry the folder itself, its ancestors or siblings; those are
             # ignored instead of being treated as a broken listing.
-            groups, pending, visited = {}, [parent], set()
+            groups, conflicts, pending, visited = {}, {}, [parent], set()
             while pending:
+                self.cancelled()
                 owner = pending.pop()
                 if owner in visited:
                     raise self.error('ساختار پوشه‌های ابر چرخه دارد.', 503)
                 visited.add(owner)
-                folder = {}
                 for item in raw.get(owner, []):
                     name = item.get('name')
                     if (not isinstance(name, str) or name in ('', '.', '..')
                             or '/' in name or '\\' in name):
                         raise self.error('فهرست بازگشتی ابر عضو نامعتبر یا تکراری دارد.', 503)
-                    if name in folder:
-                        raise self.error('نام تکراری در پوشهٔ ابری وجود دارد؛ انتخاب خودکار امن نیست.')
-                    folder[name] = item
+                folder, conflicts[owner] = self.unique_names(raw.get(owner, []))
+                for item in folder.values():
                     if not item.get('key'):
                         pending.append(item['id'])
                 groups[owner] = folder
@@ -78,6 +93,7 @@ class CloudLayout:
             self.degraded, self.last_error = True, str(error)[:300]
             return False
         self.listings.update(groups)
+        self.conflicts.update(conflicts)
         return True
 
     def file_map(self, parent, fetch_missing=False):
@@ -90,7 +106,7 @@ class CloudLayout:
                 return None
             seen.add(owner)
             listing = self.listing(owner) if fetch_missing else self.listings.get(owner)
-            if listing is None:
+            if listing is None or self.conflicts.get(owner):
                 return None
             for name, item in listing.items():
                 if not name or name in ('.', '..') or '/' in name or '\\' in name:
@@ -106,9 +122,11 @@ class CloudLayout:
 
     def folder(self, name, parent, legacy=None):
         key = (parent, name)
+        self.check_names(parent, name, legacy)
         if key in self.cache:
             return self.cache[key]
-        items = self.listing(parent)
+        items = self.listing(parent, allow_conflicts=True)
+        self.check_names(parent, name, legacy)
         current, previous = items.get(name), items.get(legacy) if legacy != name else None
         if previous:
             if previous.get('key') or current:
@@ -135,6 +153,7 @@ class CloudLayout:
         return parent
 
     def adopt_legacy(self, parent, name, old, items):
+        self.check_names(parent, name, old[2] if old else None)
         current = items.get(name)
         previous = items.get(old[2]) if old and old[2] != name else None
         if previous and previous['id'] == old[1]:

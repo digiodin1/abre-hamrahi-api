@@ -152,7 +152,7 @@ def check_transfer_url(url):
         if not first or first != second or any(not ipaddress.ip_address(address).is_global for address in first):
             raise BackupError('نشانی انتقال به شبکهٔ عمومی تعلق ندارد.')
     except OSError:
-        raise BackupError('نام میزبان انتقال قابل دسترسی نیست.') from None
+        raise BackupError('نام میزبان انتقال قابل دسترسی نیست.', 502) from None
 
 
 class HamrahiClient:
@@ -1659,6 +1659,7 @@ class BackupManager:
                             str(layout.last_error))
                 live_summary = None
                 cloud_by_path = {}
+                ambiguous_listing = False
                 usage = None
                 if not preview and not only_paths:
                     from .audit import config_stamp, local_usage, volume_stamp
@@ -1675,7 +1676,9 @@ class BackupManager:
                         if folder_id in seen_folders:
                             raise BackupError('ساختار پوشهٔ ابری چرخه دارد.', 503)
                         seen_folders.add(folder_id)
-                        for name, item in layout.listing(folder_id).items():
+                        children = layout.listing(folder_id, allow_conflicts=True)
+                        ambiguous_listing |= bool(layout.conflicts.get(folder_id))
+                        for name, item in children.items():
                             if item.get('key'):
                                 cloud_bytes += item['size']
                                 cloud_files += 1
@@ -1683,7 +1686,7 @@ class BackupManager:
                                     cloud_by_path[prefix + name] = (item['id'], item['size'])
                             else:
                                 pending_folders.append((item['id'], prefix + name + '/'))
-                    if listing_ready:
+                    if listing_ready and not ambiguous_listing:
                         live_summary = dict(usage,
                             run=run, checkedAt=now(), measuredAt=time.time_ns(), configStamp=config_stamp(config),
                             volumeStamp=volume_stamp(config),
@@ -1796,7 +1799,7 @@ class BackupManager:
                                 and result['trigger'] in ('change', 'schedule', 'daily')):
                             with preparation_lock:
                                 parent = remote_parent(job, relative)
-                                remote = layout.listing(parent).get(path.name)
+                                remote = layout.listing(parent, allow_conflicts=True).get(path.name)
                                 fast = bool(remote and remote.get('key') and remote['id'] == old[1]
                                             and remote.get('size') == old[3] == source_before[0])
                         if fast:
@@ -1829,9 +1832,9 @@ class BackupManager:
                                     # retry adopts the object instead of
                                     # sending a duplicate.
                                     layout.forget(parent)
-                                    remote_cache[parent] = layout.listing(parent)
+                                    remote_cache[parent] = layout.listing(parent, allow_conflicts=True)
                                 elif parent not in remote_cache:
-                                    remote_cache[parent] = layout.listing(parent)
+                                    remote_cache[parent] = layout.listing(parent, allow_conflicts=True)
                                 remote = layout.adopt_legacy(parent, filename, old, remote_cache[parent])
                                 if remote and old and old[1] == remote['id'] and old[0] != digest:
                                     if remaining is not None and size > remaining:
@@ -2051,6 +2054,8 @@ class BackupManager:
                         except BackupError:
                             self.cancelled()
                     if (config['syncBehavior'] == 'mirror' and not scan_failed and listing_ready
+                            and not ambiguous_listing
+                            and not any(layout.conflicts.values())
                             and no_pending
                             and len(result['errors']) == job_errors_before):
                         from .mirror import prune_cloud
