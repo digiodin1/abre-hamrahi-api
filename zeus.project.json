@@ -2,7 +2,7 @@
   "name": "abre-hamrahi-api",
   "owner": "internal",
   "kind": "local-backup-panel",
-  "description": "Windows and Android folder sync with instant or daily schedules, guarded cloud trash, live account quota, tray controls and quiet startup. Windows daily runs retry unfinished jobs within their windows and verify completion using cloud folder listings.",
+  "description": "Windows and Android folder sync with instant or daily schedules, guarded cloud trash, live account quota, tray controls and quiet startup. Windows daily runs resume after recoverable outages and verify completion using cloud folder listings.",
   "entrypoints": [
     "src/hamrahi_backup/cli.py",
     "src/hamrahi_backup/server.py",

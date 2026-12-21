@@ -378,7 +378,7 @@ class HamrahiClient:
         failure = None
         for attempt in range(self.LIST_RETRIES):
             try:
-                result = self._json('GET', endpoint + '?' + urllib.parse.urlencode(query))
+                result = self._json_once('GET', endpoint + '?' + urllib.parse.urlencode(query))
                 if not isinstance(result, dict) or not isinstance(result.get('results'), list):
                     raise BackupError('ساختار فهرست پوشه‌های ابر تغییر کرده است.')
                 return result
@@ -1783,7 +1783,7 @@ class BackupManager:
                 def process_path(path):
                     nonlocal remaining, outage_failures
                     if stop_batch.is_set():
-                        return
+                        return path
                     staged = Path(staging) / uuid.uuid4().hex
                     relative = path.relative_to(root)
                     parent = None
@@ -1808,7 +1808,7 @@ class BackupManager:
                             for attempt in range(3):
                                 with snapshot_lock:
                                     if stop_batch.is_set():
-                                        return
+                                        return path
                                     try:
                                         digest, size, mtime, is_sqlite = self.snapshot(path, staged)
                                         break
@@ -1982,6 +1982,7 @@ class BackupManager:
                     nonlocal outage_failures
                     outage_failures = 0
                     stop_batch.clear()
+                    unattempted = []
                     with ThreadPoolExecutor(max_workers=config['uploadWorkers'], thread_name_prefix="cloud-file") as executor:
                         remaining_paths, pending = iter(batch), set()
                         def submit_next():
@@ -1995,33 +1996,34 @@ class BackupManager:
                         while pending:
                             completed, pending = wait(pending, return_when=FIRST_COMPLETED)
                             for future in completed:
-                                future.result()
+                                skipped_path = future.result()
+                                if skipped_path is not None:
+                                    unattempted.append(skipped_path)
                                 self.cancelled()
                                 submit_next()
-                    return list(remaining_paths)
+                    return unattempted + list(remaining_paths)
 
                 try:
-                    batch, pauses = paths, 0
+                    batch, stalls = paths, 0
                     while batch:
+                        files_before_pass = result['files']
                         rest = run_pass(batch)
-                        tripped = stop_batch.is_set()
                         if not retry_paths and not rest:
                             break
-                        if pauses >= OUTAGE_MAX_PAUSES:
-                            break
-                        if tripped:
-                            delay = OUTAGE_PAUSE_SECONDS[min(pauses, len(OUTAGE_PAUSE_SECONDS) - 1)]
+                        if result['files'] > files_before_pass:
+                            stalls = 0
+                        if stop_batch.is_set():
+                            if stalls >= OUTAGE_MAX_PAUSES:
+                                break
+                            delay = OUTAGE_PAUSE_SECONDS[min(stalls, len(OUTAGE_PAUSE_SECONDS) - 1)]
                             self.update(phase='سرویس ابر موقتاً پاسخ نمی‌دهد؛ توقف کوتاه و ادامهٔ خودکار',
                                         fileStage=None)
                             deadline = time.monotonic() + delay
                             while time.monotonic() < deadline:
                                 self.cancelled()
                                 time.sleep(min(1, max(0, deadline - time.monotonic())))
-                            pauses += 1
-                        batch = retry_paths + [path for path in rest if path not in retry_paths]
-                        retry_paths.clear()
-                        batch = [path for path in batch if retry_attempts.get(path, 0) <= TRANSIENT_RETRIES
-                                 and not self.stop.is_set()]
+                            stalls += 1
+                        batch, retry_paths = retry_paths + rest, []
                     flush_unchanged()
                     deferred = self.settle_pending(
                         run, root, 'سرویس ابر موقتاً پاسخ نداد؛ این فایل در ادامهٔ خودکار بررسی می‌شود.')

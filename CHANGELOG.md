@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.15 - 2026-12-21
+
+- Continue Windows sync after separate cloud outages whenever files make progress between them. Files interrupted before processing stay in the retry queue.
+- Bound retries for failed cloud listing pages before moving to the existing fallback.
+
 ## 1.7.14 - 2026-12-19
 
 - Isolate conflicting cloud names so unaffected files can sync, while suppressing cloud cleanup and full completion when the inventory is ambiguous.

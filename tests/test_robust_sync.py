@@ -35,7 +35,7 @@ class ParallelListingTests(unittest.TestCase):
             offset = int(path.rsplit('offset=', 1)[1])
             seen.append(offset)
             return page_result(offset, 5000, 5000)
-        self.client._json = api
+        self.client._json_once = api
         items = self.client.list_tree(7)
         self.assertEqual(len(items), 5000)
         self.assertEqual([item['name'] for item in items[:3]], ['item-000000', 'item-000001', 'item-000002'])
@@ -50,7 +50,7 @@ class ParallelListingTests(unittest.TestCase):
                 failures['done'] = True
                 raise cb.BackupError('server hiccup', 500)
             return page_result(offset, 5000, 5000)
-        self.client._json = api
+        self.client._json_once = api
         with patch.object(cb.time, 'sleep'):
             items = self.client.list_tree(7)
         self.assertEqual(len(items), 5000)
@@ -60,7 +60,7 @@ class ParallelListingTests(unittest.TestCase):
         def api(method, path, *args, **kwargs):
             offset = int(path.rsplit('offset=', 1)[1])
             return page_result(offset, 3000, 3000)
-        self.client._json = api
+        self.client._json_once = api
         items = self.client.list_tree(7)
         self.assertEqual(len(items), 3000)
 
@@ -70,7 +70,7 @@ class ParallelListingTests(unittest.TestCase):
             offset = int(path.rsplit('offset=', 1)[1])
             calls.append(offset)
             return page_result(offset, 2000, 2000)
-        self.client._json = api
+        self.client._json_once = api
         items = self.client.list_tree(7)
         self.assertEqual(len(items), 2000)
         self.assertNotIn(9000, calls)
@@ -81,7 +81,7 @@ class ParallelListingTests(unittest.TestCase):
             if offset == 1000:
                 raise cb.BackupError('provider failed', 500)
             return page_result(offset, 3000, 3000)
-        self.client._json = api
+        self.client._json_once = api
         with patch.object(cb.time, 'sleep'), self.assertRaises(cb.BackupError) as error:
             self.client.list_tree(7)
         self.assertIn('v2/flat/list-objects', str(error.exception))
@@ -99,8 +99,17 @@ class ParallelListingTests(unittest.TestCase):
         self.assertEqual(health['lastError']['endpoint'], 'v2/flat/list-objects/')
         self.assertNotIn('parent=1', json.dumps(health))
 
+    def test_persistent_http_500_has_one_page_retry_budget(self):
+        self.client.tokens = {'access': 'synthetic-access', 'refresh': 'synthetic-refresh'}
+        def opened(request, timeout):
+            raise urllib.error.HTTPError(request.full_url, 500, 'bad', {}, io.BytesIO(b'{}'))
+        with patch.object(self.client.opener, 'open', side_effect=opened) as request, patch.object(cb.time, 'sleep'):
+            with self.assertRaises(cb.BackupError):
+                self.client.list_tree(7)
+        self.assertEqual(request.call_count, self.client.LIST_RETRIES)
+
     def test_malformed_page_still_fails_closed(self):
-        self.client._json = lambda *a, **k: {'count': 1, 'results': [{'id': 'not-int', 'name': 'x'}], 'next': None}
+        self.client._json_once = lambda *a, **k: {'count': 1, 'results': [{'id': 'not-int', 'name': 'x'}], 'next': None}
         with self.assertRaises(cb.BackupError):
             self.client.list_tree(7)
 

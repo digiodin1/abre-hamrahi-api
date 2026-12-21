@@ -122,6 +122,26 @@ class ThroughputTests(SyncHarness):
         self.assertTrue(self.manager.state['lastResult']['ok'])
         self.assertEqual(self.manager.state['lastResult']['uploaded'], 12)
 
+    def test_recovered_batches_can_survive_several_separate_outages(self):
+        self.publish(40)
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 1})
+        upload = self.cloud.upload
+        attempts = 0
+
+        def intermittent(path, name, parent, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts in range(1, 9) or attempts in range(19, 27) or attempts in range(37, 45):
+                raise cb.BackupError('synthetic outage', 502)
+            return upload(path, name, parent, **kwargs)
+
+        with patch.object(cb, 'OUTAGE_MAX_PAUSES', 1), patch.object(self.cloud, 'upload', side_effect=intermittent):
+            self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertTrue(result['ok'], result['errors'])
+        self.assertEqual(self.statuses(), {'ok': 40})
+        self.assertEqual(len(self.files()), 40)
+
     def test_listing_failure_is_retried_before_degrading(self):
         self.publish()
         self.cloud.tree_failures = 2

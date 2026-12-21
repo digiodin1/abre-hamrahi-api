@@ -109,13 +109,13 @@ class ProtocolTests(unittest.TestCase):
         current = {'id': 2, 'name': 'same.txt', 'is_current_version': True}
         historical = {'id': 1, 'name': 'same.txt', 'is_current_version': False}
         legacy = {'id': 3, 'name': 'legacy.txt'}
-        with patch.object(self.client, '_json', return_value={
+        with patch.object(self.client, '_json_once', return_value={
                 'results': [historical, current, legacy], 'next': None}):
             self.assertEqual(self.client.list_folder(7), [current, legacy])
 
     def test_history_only_page_does_not_end_pagination(self):
         current = {'id': 2, 'name': 'same.txt', 'is_current_version': True}
-        with patch.object(self.client, '_json', side_effect=[
+        with patch.object(self.client, '_json_once', side_effect=[
                 {'results': [{'id': 1, 'name': 'same.txt', 'is_current_version': False}], 'next': 'next'},
                 {'results': [current], 'next': None}]) as listing:
             self.assertEqual(self.client.list_folder(7), [current])
@@ -123,7 +123,7 @@ class ProtocolTests(unittest.TestCase):
 
     def test_invalid_current_version_flag_is_not_guessed(self):
         for flag in (None, 1, 'false'):
-            with self.subTest(flag=flag), patch.object(self.client, '_json', return_value={
+            with self.subTest(flag=flag), patch.object(self.client, '_json_once', return_value={
                     'results': [{'id': 1, 'name': 'same.txt', 'is_current_version': flag}], 'next': None}):
                 with self.assertRaises(cb.BackupError):
                     self.client.list_folder(7)
