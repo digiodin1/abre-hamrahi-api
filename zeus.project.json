@@ -2,7 +2,8 @@
   "name": "abre-hamrahi-api",
   "owner": "internal",
   "kind": "local-backup-panel",
-  "description": "Windows and Android folder sync with instant or daily schedules, guarded cloud trash, live account quota, tray controls and quiet startup. Windows daily runs resume after recoverable outages and verify completion using cloud folder listings.",
+  "description": "Windows and Android folder sync with instant or daily schedules, guarded cloud trash, live quota and tray controls. The local dashboard tracks daily runs and separates failed files from pending work.",
+  "panels": [{"label": "داشبورد ابرهمراهی", "url": "http://127.0.0.1:8799/"}],
   "entrypoints": [
     "src/hamrahi_backup/cli.py",
     "src/hamrahi_backup/server.py",
@@ -18,7 +19,7 @@
   "apis": [
     {
       "name": "local-panel",
-      "port": 8765
+      "port": 8799
     }
   ],
   "startup": "manual by default; optional per-user Windows logon from settings",

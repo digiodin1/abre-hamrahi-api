@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.8.0 - 2026-12-28
+
+- Windows: use a fresh directory listing shared by unconfirmed writes between retry passes. Prioritize other directories when consecutive failures are confined to one destination.
+- Avoid an expensive final inventory walk on incomplete mirror runs when bulk listing failed. Index per-run progress and load file reports only on demand.
+- Surface daily results on the dashboard, separate run progress from global volume comparison, and filter reports by failures or deferred files.
+- Restrict browser access to private status responses and reject ambiguous request headers and JSON settings.
+
 ## 1.7.15 - 2026-12-21
 
 - Continue Windows sync after separate cloud outages whenever files make progress between them. Files interrupted before processing stay in the retry queue.

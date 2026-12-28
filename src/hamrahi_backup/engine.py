@@ -711,6 +711,7 @@ class BackupManager:
             db.execute('PRAGMA journal_mode=WAL')
             db.execute('CREATE TABLE IF NOT EXISTS files (job TEXT, rel TEXT, sha TEXT, size INTEGER, mtime INTEGER, remote_id INTEGER, remote_name TEXT, PRIMARY KEY(job,rel))')
             db.execute('CREATE TABLE IF NOT EXISTS run_items (run TEXT, path TEXT, status TEXT, size INTEGER, error TEXT, remote_id INTEGER, PRIMARY KEY(run,path))')
+            db.execute('CREATE INDEX IF NOT EXISTS run_item_progress ON run_items(run,status,size)')
             db.execute('CREATE TABLE IF NOT EXISTS folder_audits (job TEXT PRIMARY KEY, payload TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS folder_volumes (job TEXT PRIMARY KEY, payload TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS audit_files (job TEXT, rel TEXT, local_size INTEGER, cloud_size INTEGER, remote_id INTEGER, status TEXT, error TEXT, PRIMARY KEY(job,rel))')
@@ -942,9 +943,11 @@ class BackupManager:
         if cached and cached[0] == run and time.monotonic() - cached[3] < 1.5:
             return cached[1], cached[2][0], cached[2][1]
         with self.db() as db:
-            counts = dict(db.execute('SELECT status,count(*) FROM run_items WHERE run=? GROUP BY status', (run,)))
-            total_bytes, matched_bytes = db.execute(
-                "SELECT coalesce(sum(size),0),coalesce(sum(CASE WHEN status IN ('ok','unchanged','preview','trashed') THEN size ELSE 0 END),0) FROM run_items WHERE run=?", (run,)).fetchone()
+            totals = db.execute('SELECT status,count(*),coalesce(sum(size),0) FROM run_items WHERE run=? GROUP BY status',
+                                (run,)).fetchall()
+        counts = {status: count for status, count, _ in totals}
+        total_bytes = sum(size for _, _, size in totals)
+        matched_bytes = sum(size for status, _, size in totals if status in ('ok', 'unchanged', 'preview', 'trashed'))
         self.progress_cache = (run, counts, (total_bytes, matched_bytes), time.monotonic())
         return counts, total_bytes, matched_bytes
 
@@ -1058,8 +1061,12 @@ class BackupManager:
             raise BackupError('شناسهٔ گزارش معتبر نیست.')
         if type(offset) is not int or not 0 <= offset <= 100000000:
             raise BackupError('شمارهٔ صفحه معتبر نیست.')
-        failed_only = data.get('failedOnly', False) is True
-        where = 'run=?' + (" AND status IN ('error','deferred')" if failed_only else '')
+        filters = {'all': '', 'error': " AND status='error'", 'deferred': " AND status='deferred'",
+                   'unfinished': " AND status IN ('error','deferred')"}
+        selection = data.get('filter', 'unfinished' if data.get('failedOnly') is True else 'all')
+        if not isinstance(selection, str) or selection not in filters:
+            raise BackupError('فیلتر گزارش معتبر نیست.')
+        where = 'run=?' + filters[selection]
         with self.db() as db:
             total = db.execute('SELECT count(*) FROM run_items WHERE ' + where, (run,)).fetchone()[0]
             rows = db.execute('SELECT path,status,size,error,remote_id FROM run_items WHERE ' + where +
@@ -1775,10 +1782,7 @@ class BackupManager:
                     fingerprint_records.clear()
                 preparation_lock, result_lock, snapshot_lock = threading.Lock(), threading.Lock(), threading.Lock()
                 outage_failures, retry_paths, retry_attempts = 0, [], {}
-                # Files whose last write was never confirmed. Their folder is
-                # re-read from the service before the retry decides anything,
-                # so an upload that quietly landed is adopted, not repeated.
-                uncertain = set()
+                uncertain_parents, failing_directories = set(), set()
                 stop_batch = threading.Event()
                 def process_path(path):
                     nonlocal remaining, outage_failures
@@ -1826,14 +1830,7 @@ class BackupManager:
                         if not preview and not fast:
                             with preparation_lock:
                                 parent = remote_parent(job, relative)
-                                if (parent, filename) in uncertain:
-                                    # Our earlier write may have landed: re-read
-                                    # this one folder from the service so the
-                                    # retry adopts the object instead of
-                                    # sending a duplicate.
-                                    layout.forget(parent)
-                                    remote_cache[parent] = layout.listing(parent, allow_conflicts=True)
-                                elif parent not in remote_cache:
+                                if parent not in remote_cache:
                                     remote_cache[parent] = layout.listing(parent, allow_conflicts=True)
                                 remote = layout.adopt_legacy(parent, filename, old, remote_cache[parent])
                                 if remote and old and old[1] == remote['id'] and old[0] != digest:
@@ -1932,6 +1929,8 @@ class BackupManager:
                                 result['samples'].append({'path': str(path), 'bytes': size, 'changed': not exists})
                             self.update(uploaded=result['uploaded'], skipped=result['unchanged'], bytes=result['bytes'])
                             outage_failures = 0
+                            if not stop_batch.is_set():
+                                failing_directories.clear()
                     except (OSError, sqlite3.Error, BackupError) as error:
                         if isinstance(error, SyncWindowEnded) or self.stop.is_set():
                             raise
@@ -1945,14 +1944,10 @@ class BackupManager:
                         status = error.status if isinstance(error, BackupError) else None
                         retryable = False
                         if status in TRANSIENT_STATUS:
-                            # The write may have landed even though the answer was
-                            # lost. Forget what we knew about this folder so the
-                            # retry reads it back and adopts our own object
-                            # instead of sending a second copy.
-                            with preparation_lock:
-                                if parent is not None:
-                                    uncertain.add((parent, path.name))
                             with result_lock:
+                                if parent is not None:
+                                    uncertain_parents.add(parent)
+                                failing_directories.add(path.parent)
                                 attempts = retry_attempts.get(path, 0)
                                 if attempts < TRANSIENT_RETRIES:
                                     retry_attempts[path] = attempts + 1
@@ -1981,6 +1976,11 @@ class BackupManager:
                 def run_pass(batch):
                     nonlocal outage_failures
                     outage_failures = 0
+                    for owner in uncertain_parents:
+                        layout.forget(owner)
+                        remote_cache.pop(owner, None)
+                    uncertain_parents.clear()
+                    failing_directories.clear()
                     stop_batch.clear()
                     unattempted = []
                     with ThreadPoolExecutor(max_workers=config['uploadWorkers'], thread_name_prefix="cloud-file") as executor:
@@ -2024,6 +2024,9 @@ class BackupManager:
                                 time.sleep(min(1, max(0, deadline - time.monotonic())))
                             stalls += 1
                         batch, retry_paths = retry_paths + rest, []
+                        if stop_batch.is_set() and len(failing_directories) == 1 and rest:
+                            blocked = next(iter(failing_directories))
+                            batch.sort(key=lambda candidate: candidate.parent == blocked)
                     flush_unchanged()
                     deferred = self.settle_pending(
                         run, root, 'سرویس ابر موقتاً پاسخ نداد؛ این فایل در ادامهٔ خودکار بررسی می‌شود.')
@@ -2064,6 +2067,9 @@ class BackupManager:
                         prune_cloud(self, job, config, layout, run, result, source_identities.get(job['id']))
                     from .audit import capture_synced_folder
                     self.update(phase='اندازه‌گیری پوشهٔ محلی و ابری', current=job['path'], fileStage=None)
+                    if config['syncBehavior'] == 'mirror' and not listing_ready and not no_pending:
+                        self.update(phase='صف کامل نشد؛ بررسی نهایی پس از ادامهٔ همگام‌سازی', fileStage=None)
+                        continue
                     summary = capture_synced_folder(self, config, job, scanned_paths, result,
                                                     verify_existing and config['verifyUploads'],
                                                     layout=layout, usage=usage)

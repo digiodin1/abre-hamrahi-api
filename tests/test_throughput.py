@@ -151,6 +151,51 @@ class ThroughputTests(SyncHarness):
         self.assertFalse([item for item in result.get('warnings', []) if 'فهرست یکجای ابر' in str(item)])
         self.assertEqual(self.cloud.tree_calls, 3)
 
+    def test_unconfirmed_writes_share_one_fresh_listing_per_directory(self):
+        self.publish(7)
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 1})
+        upload, listing = self.cloud.upload, self.cloud.list_folder
+        reads_after_batch = []
+        def lost_response(*args, **kwargs):
+            upload(*args, **kwargs)
+            raise cb.BackupError('lost completion response', 502)
+        def count_reads(parent=None):
+            if self.cloud.uploads == 7:
+                reads_after_batch.append(parent)
+            return listing(parent)
+        with patch.object(self.cloud, 'upload', side_effect=lost_response), \
+                patch.object(self.cloud, 'list_folder', side_effect=count_reads):
+            self.manager.sync()
+        self.assertTrue(self.manager.state['lastResult']['ok'])
+        self.assertEqual(len(reads_after_batch), 1)
+        self.assertEqual(self.cloud.uploads, 7)
+        self.assertEqual(self.cloud.verifications, 7)
+
+    def test_one_failing_directory_does_not_starve_healthy_siblings(self):
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 1})
+        broken = self.source / 'broken'
+        broken.mkdir()
+        for number in range(30):
+            (broken / f'{number}.txt').write_bytes(b'12345')
+        (self.source / 'fresh.txt').write_bytes(b'new')
+        upload = self.cloud.upload
+        def partial_outage(path, name, parent, **kwargs):
+            if name != 'fresh.txt':
+                raise cb.BackupError('rejected by one destination', 502)
+            return upload(path, name, parent, **kwargs)
+        self.manager.state['trigger'] = 'daily'
+        with patch.object(cb, 'OUTAGE_MAX_PAUSES', 1), patch.object(self.cloud, 'upload', side_effect=partial_outage):
+            self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertFalse(result['ok'])
+        self.assertEqual([item['name'] for item in self.files()], ['fresh.txt'])
+        self.assertEqual(sum(self.statuses().values()), 31)
+        self.assertGreater(self.statuses().get('deferred', 0), 0)
+        self.assertEqual(self.manager.items({'run': result['id'], 'filter': 'error'})['total'],
+                         self.statuses().get('error', 0))
+        self.assertEqual(self.manager.items({'run': result['id'], 'filter': 'deferred'})['total'],
+                         self.statuses()['deferred'])
+
     def test_empty_cloud_listing_is_not_treated_as_success_after_failures(self):
         self.publish(1)
         self.cloud.tree_failures = 99

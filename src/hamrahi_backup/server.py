@@ -11,6 +11,21 @@ from .engine import BackupError
 from . import __version__
 
 MAX_BODY = 64 * 1024
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Duplicate JSON field')
+        result[key] = value
+    return result
+
+
+def invalid_number(value):
+    raise ValueError('Non-finite number')
+
+
 ASSETS = {
     '/app.svg': ('app.svg', 'image/svg+xml'),
     '/favicon.ico': ('app.ico', 'image/x-icon'),
@@ -103,6 +118,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+        self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
         self.send_header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('Connection', 'close')
@@ -115,18 +131,22 @@ class Handler(BaseHTTPRequestHandler):
             loopback = ipaddress.ip_address(self.client_address[0]).is_loopback
         except ValueError:
             loopback = False
-        return (loopback
-                and len(self.headers.get_all('Host', [])) == 1
-                and self.headers.get('Host') in self.server.hosts
-                and (self.headers.get('Origin') in self.server.origins if require_origin
-                     else self.headers.get('Origin', next(iter(self.server.origins))) in self.server.origins)
+        host = self.headers.get('Host')
+        origin = self.headers.get('Origin')
+        return (loopback and host in self.server.hosts
+                and all(len(self.headers.get_all(name, [])) <= 1 for name in (
+                    'Host', 'Origin', 'Sec-Fetch-Site', 'Sec-Fetch-Mode', 'Content-Type', 'X-Abr-Hamrahi-CSRF'))
+                and ((origin is None and not require_origin) or origin == 'http://' + host)
                 and self.headers.get('Sec-Fetch-Site', 'none') in ('none', 'same-origin'))
 
     def do_GET(self):
         if not self.allowed():
             self.reply(403, {'error': 'دسترسی فقط از پنل محلی مجاز است.'})
         elif self.path == '/api/backup':
-            self.reply(200, self.server.manager.public() | {'csrfToken': self.server.csrf})
+            if self.headers.get('Sec-Fetch-Mode') in ('navigate', 'no-cors'):
+                self.reply(403, {'error': 'اطلاعات حساب فقط از داخل پنل قابل مشاهده است.'})
+            else:
+                self.reply(200, self.server.manager.public() | {'csrfToken': self.server.csrf})
         elif self.path == '/api/status':
             self.reply(200, {'app': 'abre-hamrahi-api',
                             'status': 'shutting-down' if self.server.exit_requested.is_set() else 'ready'})
@@ -138,7 +158,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         token = self.headers.get('X-Abr-Hamrahi-CSRF', '')
-        if not self.allowed(require_origin=True) or not hmac.compare_digest(token, self.server.csrf):
+        if not self.allowed(require_origin=True) or not token.isascii() or not hmac.compare_digest(token, self.server.csrf):
             try:
                 length = int(self.headers.get('Content-Length', '0'))
                 if 0 <= length <= MAX_BODY:
@@ -147,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             self.reply(403, {'error': 'درخواست از پنل محلی تأیید نشد؛ صفحه را تازه کنید.'})
             return
-        if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1:
+        if 'Transfer-Encoding' in self.headers or len(self.headers.get_all('Content-Length', [])) != 1:
             self.reply(400, {'error': 'طول درخواست معتبر نیست.'})
             return
         try:
@@ -161,7 +181,7 @@ class Handler(BaseHTTPRequestHandler):
             # turn a useful HTTP error into a Windows TCP reset on close.
             if self.headers.get_content_type() != 'application/json':
                 raise BackupError('نوع درخواست باید JSON باشد.', 415)
-            data = json.loads(body)
+            data = json.loads(body.decode('utf-8'), object_pairs_hook=unique_fields, parse_constant=invalid_number)
             if not isinstance(data, dict):
                 raise BackupError('درخواست باید یک شیء JSON باشد.')
             prefix = '/api/backup/'
@@ -186,7 +206,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, result)
         except BackupError as error:
             self.reply(error.status, {'error': str(error), 'captcha': error.captcha})
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             self.reply(400, {'error': 'ساختار JSON معتبر نیست.'})
         except TimeoutError:
             self.reply(408, {'error': 'مهلت درخواست تمام شد.'})

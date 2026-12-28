@@ -108,7 +108,8 @@ class Updates(unittest.TestCase):
             with patch.object(updater.time, 'time', return_value=info['deadline']), patch.object(updater, 'check', side_effect=OSError()):
                 self.assertTrue(service.refresh()['mandatory'])
                 self.assertIn('error', service.snapshot())
-                manager = BackupManager(directory, client=FakeCloud(), state_dir=directory)
+                with patch('hamrahi_backup.engine.__version__', '1.7.5'):
+                    manager = BackupManager(directory, client=FakeCloud(), state_dir=directory)
                 try:
                     with self.assertRaises(BackupError) as error: manager.start('sync')
                     self.assertEqual(error.exception.status, 426)

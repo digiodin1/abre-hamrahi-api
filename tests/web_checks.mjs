@@ -19,6 +19,7 @@ export async function runWebChecks() {
     removeAttribute(name) { delete this.attrs[name]; }
     hasAttribute(name) { return Object.hasOwn(this.attrs,name); }
     replaceChildren(...children) { this.children = children; }
+    focus() { this.focused = true; }
   }
   for (const match of html.matchAll(/\bid="([^"]+)"/g)) {
     assert(!elements.has(match[1]), 'Duplicate element ID');
@@ -80,6 +81,24 @@ export async function runWebChecks() {
   const settle=async()=>{for(let i=0;i<5;i++)await new Promise(setImmediate);};
   await settle();
   assert.equal(panels.filter(p=>!p.hidden).length,1,'Exactly one page should be visible');
+  assert(!calls.some(call=>call.action==='items'),'Hidden file reports should not be fetched on the dashboard');
+  model.history.unshift({...result,id:'b'.repeat(32),trigger:'daily',preview:false,uploaded:9,unchanged:12,errorCount:2,deferred:321});
+  await vm.runInContext('poll()',context);
+  assert.equal(elements.get('cycle-success').textContent,'۲۱');
+  assert.equal(elements.get('cycle-waiting').textContent,'۳۲۱');
+  elements.get('cycle-open').onclick();
+  await settle();
+  assert.equal(calls.at(-1).data.filter,'error');
+  assert.equal(calls.at(-1).data.run,'b'.repeat(32));
+  elements.get('report-filter').value='deferred';
+  elements.get('report-filter').onchange();
+  await settle();
+  assert.equal(calls.at(-1).data.filter,'deferred');
+  const reportReads=calls.length;
+  await vm.runInContext('poll()',context);
+  assert.equal(calls.length,reportReads,'A completed report must not reload on every poll');
+  elements.get('report-back').onclick();
+  model.history.shift();
   tabs.find(tab=>tab.dataset.page==='settings').onclick();
   assert.equal(panels.find(p=>!p.hidden).dataset.panel,'settings');
   assert(elements.get('sync-on-change').disabled,'Change trigger depends on automatic mode');

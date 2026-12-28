@@ -14,9 +14,14 @@ let model = null, folders = [], dirty = false, initialized = false, captcha = {}
 let activeRequests = 0, lastBusy = false, messageTimer, polling = false, closing = false;
 const views = {run: {run:null, offset:0, sequence:0}, report: {run:null, offset:0, sequence:0}};
 let folderView = {job:null, offset:0, sequence:0};
+let currentPage = '', historyMarkup = '', reportOpener = null;
 
 function showPage(page) {
   if (!['account','folders','settings','run','reports'].includes(page)) page = 'account';
+  const entering = currentPage !== page;
+  currentPage = page;
+  $('overview').hidden = page !== 'account';
+  $('page-title').textContent = {account:'داشبورد', folders:'پوشه‌ها', run:'پردازش‌ها', reports:'گزارش‌ها', settings:'تنظیمات'}[page];
   document.querySelectorAll('[data-panel]').forEach(el => el.hidden = el.dataset.panel !== page);
   document.querySelectorAll('[data-page]').forEach(el => {
     const active = el.dataset.page === page;
@@ -24,7 +29,7 @@ function showPage(page) {
     if (active) el.setAttribute('aria-current','page'); else el.removeAttribute('aria-current');
   });
   if (location.hash !== '#' + page) location.hash = page;
-  if (page === 'reports' && views.report.run) loadItems('report').catch(error => message(error.message,true));
+  if (entering && page === 'run' && views.run.run) loadItems('run').catch(error => message(error.message,true));
 }
 function message(text, error=false) {
   if (closing) return;
@@ -130,7 +135,11 @@ function renderGauges(state) {
   setGauge('activity',percent);
   $('activity-value').textContent = Number.isFinite(percent) ? nf.format(Math.round(Math.min(100,percent)*100)/100)+'٪' : '—';
   $('activity-label').textContent = 'درصد تطابق حجم ابر و محلی';
-  $('activity-detail').textContent = `تطابق حجم ${Number.isFinite(match.bytePercent) ? nf.format(match.bytePercent)+'٪' : '—'} · تطابق فایل ${Number.isFinite(match.filePercent) ? nf.format(match.filePercent)+'٪' : '—'} · محلی: ${size(match.totalBytes||0)} · ابر: ${size(match.cloudBytes||0)} · باقی‌مانده: ${size(match.remainingBytes||0)}${match.excludedBytes ? ` · خارج از سینک ${size(match.excludedBytes)}` : ''}${match.stale ? ' · آخرین اندازه‌گیری' : ''}${match.checkedAt ? ` · ${date(match.checkedAt)}` : ''}`;
+  const difference = match.extraBytes > 0 ? 'حجم بیشتر در ابر: ' + size(match.extraBytes) :
+    match.remainingBytes > 0 ? 'اختلاف حجم: ' + size(match.remainingBytes) : '';
+  $('activity-detail').textContent = !match.known && !Number.isFinite(percent) ? 'در انتظار اندازه‌گیری پوشه‌ها' :
+    ['محلی: ' + size(match.totalBytes), 'ابر: ' + size(match.cloudBytes), difference,
+      match.stale ? 'آخرین اندازه‌گیری' : '', date(match.checkedAt)].filter(Boolean).join(' · ');
   $('activity-gauge').classList.toggle('gauge-error',!match.complete && !!state.errors?.length);
 }
 function populate(config) {
@@ -170,18 +179,90 @@ function renderProgress(s) {
   const stages = [['snapshot','نسخهٔ موقت'], ...(s.action === 'audit' ? [['verify','بررسی صحت']] : s.action !== 'preview' ? [['upload','ارسال'], ...(model.config.verifyUploads ? [['verify','بررسی صحت']] : [])] : []), ['record','ثبت']];
   const current = stages.findIndex(step => step[0] === s.fileStage);
   $('file-stages').innerHTML = s.busy && current >= 0 ? stages.map(([key,label], i) => `<span class="${i<current?'success':''}">${i<current?'✓ ':i===current?'◌ ':''}${label}</span>`).join(' ← ') : '';
-  const p = s.progress || {}, match = model.syncMatch || {}, known = Number.isFinite(match.percent), percent = match.percent;
+  const p = s.progress || {}, percent = p.percent, known = Number.isFinite(percent) && p.total > 0;
   const bar = $('overall-progress');
   bar.max = 100;
   if (known) bar.value = percent; else bar.removeAttribute('value');
   bar.hidden = !s.busy && !known;
   bar.classList.toggle('has-errors', !!p.failed || !!p.waiting);
   $('progress-percent').textContent = known ? nf.format(Math.round(Math.min(100,percent)*100)/100) + '٪' : s.busy ? 'در حال آماده‌سازی…' : '';
-  $('progress-detail').textContent = (known ? `تطابق حجم ${Number.isFinite(match.bytePercent) ? nf.format(match.bytePercent)+'٪' : '—'} · تطابق فایل ${Number.isFinite(match.filePercent) ? nf.format(match.filePercent)+'٪' : '—'} · محلی: ${size(match.totalBytes||0)} · ابر: ${size(match.cloudBytes || 0)} · باقی‌مانده: ${size(match.remainingBytes||0)}` : '') + (p.failed ? ` · ${nf.format(p.failed)} خطا` : '') + (p.waiting ? ` · ${nf.format(p.waiting)} در انتظار ادامه` : '');
+  $('progress-detail').textContent = (p.total ? 'حجم تأییدشدهٔ این اجرا: ' + size(p.matchedBytes) + ' از ' + size(p.totalBytes) +
+    ' · ' + nf.format(p.successful || 0) + ' فایل موفق از ' + nf.format(p.total) : '') +
+    (p.failed ? ' · ' + nf.format(p.failed) + ' خطا' : '') + (p.waiting ? ' · ' + nf.format(p.waiting) + ' در انتظار ادامه' : '');
   const transfer = s.transfer || {};
   $('run-counts').innerHTML = `<span>ارسال‌شده: <b>${nf.format(s.uploaded)}</b></span><span>بدون تغییر: <b>${nf.format(s.skipped)}</b></span><span>حجم ثبت‌شده: <b>${size(s.bytes)}</b></span>${s.busy ? `<span>در حال ارسال: <b>${nf.format(transfer.activeFiles||0)} فایل</b></span><span>سرعت متوسط: <b>${size(transfer.bytesPerSecond||0)} / ثانیه</b></span><span>دادهٔ ارسال‌شدهٔ این اجرا: <b>${size(transfer.sentBytes||0)}</b></span>` : ''}`;
   const recovery = s.recovery || {};
   $('recovery-state').textContent = recovery.attempt ? (recovery.enabled ? (s.busy ? 'تلاش مجدد خودکار در حال اجراست؛ فایل‌های موفق قبلی دوباره بارگذاری نمی‌شوند.' : `ادامهٔ خودکار پس از خطا: ${date(recovery.retryAt * 1000)} · تلاش ${nf.format(recovery.attempt)}`) : 'ادامهٔ خودکار متوقف است؛ برای ادامه «شروع / ادامهٔ پشتیبان‌گیری» را بزنید.') : '';
+}
+function latestDaily() {
+  return model.history.find(report => report.trigger === 'daily');
+}
+function issueCount(report) {
+  return report.errorCount ?? report.errors?.length ?? 0;
+}
+function renderCycle() {
+  const state = model.state;
+  const live = state.busy && state.trigger === 'daily';
+  const last = latestDaily();
+  const scheduled = model.config.folders.filter(folder => folder.enabled && folder.syncMode === 'daily');
+  $('cycle').hidden = !live && !last && !scheduled.length;
+  const progress = state.progress || {};
+  const counted = live ? progress.total > 0 : !!last;
+  const failures = live ? progress.failed : last && issueCount(last);
+  const waiting = live ? progress.total - progress.done : last?.deferred;
+  const success = live ? progress.successful : (last?.uploaded || 0) + (last?.unchanged || 0);
+  const reportJobs = scheduled.filter(folder => last?.jobs?.includes(folder.id));
+  const label = !live && reportJobs.length === 1 ? ' · ' + reportJobs[0].name : '';
+  $('cycle-heading').textContent = (live ? 'همگام‌سازی روزانه در جریان است' : last ? 'آخرین نوبت روزانه' : 'برنامهٔ روزانه') + label;
+  $('cycle-time').textContent = live ? state.phase : last
+    ? date(last.at) + ' · ' + (last.ok ? 'تکمیل شد' : last.windowEnded ? 'پایان بازه؛ ناتمام' : 'ناتمام')
+    : 'هنوز اجرا نشده است';
+  const next = scheduled.map(folder => state.folderSchedules?.[folder.id])
+    .map(schedule => schedule?.retryAt || schedule?.nextRun).filter(Number.isFinite).sort((left,right) => left-right)[0];
+  $('cycle-next').textContent = !scheduled.length ? 'بدون برنامهٔ فعال' : !model.authenticated ? 'نیاز به ورود'
+    : !model.config.automatic || model.config.automaticPaused ? 'اجرای خودکار متوقف است'
+    : !live && next ? 'اجرای بعدی: ' + date(next*1000) : scheduled.length === 1
+    ? 'بازه: ' + scheduled[0].dailyTime + ' تا ' + scheduled[0].dailyEndTime : '';
+  $('cycle-success').textContent = counted ? nf.format(success || 0) : '—';
+  $('cycle-errors').textContent = counted ? nf.format(failures || 0) : '—';
+  $('cycle-waiting').textContent = counted ? nf.format(waiting || 0) : '—';
+  $('cycle-open').textContent = live ? 'مشاهدهٔ پردازش' : !last ? 'تنظیم پوشه‌ها' : failures ? 'مشاهدهٔ خطاها' : 'مشاهدهٔ گزارش';
+}
+function renderHistory() {
+  const filter = $('history-filter').value;
+  const rows = model.history.filter(report => filter === 'daily' ? report.trigger === 'daily' :
+    filter === 'issues' ? !report.ok || report.deferred || issueCount(report) : true);
+  const html = rows.length ? '<table><thead><tr><th>شروع / پایان</th><th>نوع</th><th>ارسال</th><th>بدون تغییر</th><th>حجم</th><th>در انتظار</th><th>نتیجه</th></tr></thead><tbody>' +
+    rows.map(report => {
+      const type = report.audit ? 'بررسی صحت' : report.retry ? 'تلاش مجدد' : report.preview ? 'پیش‌نمایش' :
+        report.trigger === 'daily' ? 'روزانه' : report.trigger === 'change' ? 'آنی' : 'همگام‌سازی';
+      const problems = issueCount(report);
+      const outcome = problems ? '✕ ' + nf.format(problems) + ' خطا' : report.windowEnded ? 'پایان بازه' :
+        report.deferred || !report.ok ? 'ناتمام' : '✓ موفق';
+      return '<tr><td><button class="link" data-report="' + esc(report.id) + '">' + date(report.at) + '</button>' +
+        (report.completedAt ? '<br>' + date(report.completedAt) : '') + '</td><td>' + type +
+        '</td><td>' + nf.format(report.uploaded) + '</td><td>' + nf.format(report.unchanged) + '</td><td>' +
+        size(report.bytes) + '</td><td>' + nf.format(report.deferred || 0) + '</td><td class="' +
+        (problems ? 'bad' : report.ok && !report.deferred ? 'success' : 'muted') + '">' + outcome + '</td></tr>';
+    }).join('') + '</tbody></table>' : '<div class="empty">گزارشی با این فیلتر پیدا نشد.</div>';
+  if (historyMarkup !== html) { $('history').innerHTML = html; historyMarkup = html; }
+}
+function openReport(report, filter, opener) {
+  if (!report) return;
+  reportOpener = opener;
+  views.report.run = report.id;
+  views.report.offset = 0;
+  $('report-filter').value = filter;
+  $('report-list').hidden = true;
+  $('report-detail').hidden = false;
+  $('report-back').textContent = opener === $('cycle-open') ? 'بازگشت به داشبورد' : 'بازگشت به نوبت‌ها';
+  $('report-title').textContent = date(report.at);
+  $('report-summary').textContent = nf.format(report.uploaded) + ' ارسال · ' + nf.format(report.unchanged) +
+    ' بدون تغییر · ' + nf.format(issueCount(report)) + ' خطا · ' + nf.format(report.deferred || 0) + ' در انتظار';
+  errorParagraphs($('report-errors'), [...new Set([...(report.errors || []), ...(report.warnings || [])])]);
+  showPage('reports');
+  $('report-title').focus();
+  loadItems('report').catch(error=>message(error.message,true));
 }
 function render() {
   ensureUpdateControls();
@@ -203,6 +284,10 @@ function render() {
   $('startup-state').textContent = model.startup.error || (model.startup.registered ? 'اجرای خودکار ویندوز فعال است.' : c.startupEnabled ? 'ثبت ویندوز در دسترس نیست؛ گزینه را خاموش و دوباره روشن کنید.' : '');
   renderProgress(s);
   renderGauges(s);
+  renderCycle();
+  $('panel-status').textContent = s.busy ? 'در حال پردازش' : !model.authenticated ? 'نیاز به ورود' :
+    c.automaticPaused ? 'توقف موقت' : c.automatic ? 'اجرای خودکار فعال' : 'اجرای دستی';
+  $('panel-status').classList.toggle('bad', !model.authenticated || !!s.scheduleError);
   renderFolders();
   const previousErrors = s.busy && s.lastResult && !s.lastResult.ok ? s.lastResult.errors.map(text => 'خطای نوبت قبل: ' + text) : [];
   const providerErrors = (model.diagnostics?.recent || []).slice(-3).map(note =>
@@ -212,7 +297,7 @@ function render() {
   $('result').textContent = result ? `${result.audit?'آخرین بررسی صحت':result.preview?'پیش‌نمایش':result.trigger==='daily'?'همگام‌سازی روزانه':'آخرین ارسال'} · ${date(result.at)} · ${nf.format(result.excluded)} استثنا${result.continuation ? ' · '+result.continuation : ''}` : '';
   const run = s.busy ? s.runId : result?.id;
   if (views.run.run !== run) { views.run.run = run; views.run.offset = 0; }
-  $('history').innerHTML = model.history.length ? `<table><thead><tr><th>شروع / پایان</th><th>نوع</th><th>فایل تازه</th><th>بدون تغییر</th><th>حجم</th><th>نتیجه</th></tr></thead><tbody>${model.history.map((h,i)=>`<tr><td><button class="link" data-report="${i}">${date(h.at)}</button>${h.completedAt ? '<br>'+date(h.completedAt) : ''}</td><td>${h.audit?'بررسی صحت':h.retry?'تلاش مجدد':h.preview?'پیش‌نمایش':h.trigger==='daily'?'روزانه':'ارسال'}</td><td>${nf.format(h.uploaded)}</td><td>${nf.format(h.unchanged)}</td><td dir="ltr">${size(h.bytes)}</td><td class="${h.ok?'success':h.windowEnded&&!(h.errorCount??h.errors.length)?'muted':'bad'}">${h.ok?'✓ موفق':h.windowEnded?'پایان بازه · '+nf.format(h.deferred||0)+' در انتظار'+((h.errorCount??h.errors.length)?' · '+nf.format(h.errorCount??h.errors.length)+' خطا':''):'✕ '+nf.format(h.errorCount??h.errors.length)+' خطا'}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">گزارشی ثبت نشده است.</div>';
+  renderHistory();
   renderControls();
 }
 function ensureUpdateControls() {
@@ -234,7 +319,9 @@ async function loadItems(viewName) {
   const view = views[viewName], container = $(viewName + '-files');
   if (!view.run) { container.replaceChildren(); return; }
   const sequence = ++view.sequence;
-  const data = await api('items', {run:view.run, offset:view.offset, failedOnly:viewName==='report' && $('report-failed').checked});
+  if (viewName === 'report') container.textContent = 'در حال دریافت فایل‌ها…';
+  const filter = viewName === 'report' ? $('report-filter').value : 'all';
+  const data = await api('items', {run:view.run, offset:view.offset, filter});
   if (sequence !== view.sequence || data.run !== view.run) return;
   const statuses = {queued:'در صف', deferred:'در انتظار ادامه', processing:'در حال پردازش', ok:'✓ ارسال شد', unchanged:'✓ بدون تغییر', trashed:'✓ سطل زباله', preview:'✓ آمادهٔ ارسال', error:'✕ خطا'};
   // Historic rows from older releases may have no stored explanation.
@@ -264,12 +351,28 @@ async function poll() {
     if (lastBusy && !model.state.busy) message(model.state.lastResult?.continuation || model.state.errors[0] || model.state.phase, !!model.state.errors.length);
     lastBusy = model.state.busy;
     render();
-    await loadItems('run');
-    if (!$('report-detail').hidden) await loadItems('report');
-  } catch (error) { if (!closing) message('دریافت وضعیت ناموفق بود: ' + error.message, true); }
+    if (currentPage === 'run' && (model.state.busy || views.run.loaded !== views.run.run)) {
+      await loadItems('run');
+      views.run.loaded = model.state.busy ? null : views.run.run;
+    }
+  } catch (error) {
+    if (!closing) {
+      $('panel-status').textContent = 'ارتباط قطع است · داده‌های قبلی';
+      $('panel-status').classList.toggle('bad', true);
+      message('دریافت وضعیت ناموفق بود: ' + error.message, true);
+    }
+  }
   finally { polling = false; }
 }
-document.querySelectorAll('[data-page]').forEach(button => button.onclick = () => showPage(button.dataset.page));
+document.querySelectorAll('[data-page]').forEach(button => button.onclick = () => {
+  if (button.dataset.page === 'reports') {
+    views.report.run = null;
+    views.report.sequence++;
+    $('report-detail').hidden = true;
+    $('report-list').hidden = false;
+  }
+  showPage(button.dataset.page);
+});
 window.addEventListener('hashchange', () => showPage(location.hash.slice(1)));
 $('auth-form').onsubmit = event => {
   event.preventDefault();
@@ -364,11 +467,8 @@ document.addEventListener('click',event=>{
   if(!button || button.disabled) return;
   event.preventDefault();
   if(button.hasAttribute('data-report')) {
-    const report=model.history[Number(button.dataset.report)];
-    views.report.run=report.id; views.report.offset=0;
-    $('report-detail').hidden=false; $('report-title').textContent=date(report.at);
-    errorParagraphs($('report-errors'),report.errors);
-    loadItems('report').catch(error=>message(error.message,true)); return;
+    openReport(model.history.find(report => report.id === button.dataset.report), 'all', button);
+    return;
   }
   if(button.hasAttribute('data-next') || button.hasAttribute('data-prev')) {
     const name=button.dataset.next||button.dataset.prev;
@@ -384,7 +484,25 @@ document.addEventListener('click',event=>{
     else message(result.message);
   });
 });
-$('report-failed').onchange=()=>{views.report.offset=0;loadItems('report').catch(error=>message(error.message,true));};
+$('history-filter').onchange = renderHistory;
+$('report-filter').onchange = () => {
+  views.report.offset = 0;
+  loadItems('report').catch(error => message(error.message,true));
+};
+$('cycle-open').onclick = () => {
+  if (model.state.busy && model.state.trigger === 'daily') return showPage('run');
+  const report = latestDaily();
+  if (!report) return showPage('folders');
+  openReport(report, issueCount(report) ? 'error' : report.deferred ? 'deferred' : 'all', $('cycle-open'));
+};
+$('report-back').onclick = () => {
+  views.report.run = null;
+  views.report.sequence++;
+  $('report-detail').hidden = true;
+  $('report-list').hidden = false;
+  if (reportOpener === $('cycle-open')) showPage('account');
+  (reportOpener?.isConnected ? reportOpener : $('history-filter')).focus();
+};
 window.addEventListener('beforeunload',event=>{if(dirty){event.preventDefault();event.returnValue='';}});
 showPage(location.hash.slice(1)); renderControls();
 poll(); setInterval(poll,1500);

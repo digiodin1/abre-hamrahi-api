@@ -112,6 +112,21 @@ class PanelTests(unittest.TestCase):
                      '/api/inventory', '/.backup/config.json', '/backup.js?file=secret']:
             self.assertEqual(self.request(path)[0], 404)
 
+    def test_browser_state_requests_must_come_from_the_panel(self):
+        for mode in ('navigate', 'no-cors'):
+            self.assertEqual(self.request('/api/backup', headers={'Sec-Fetch-Mode': mode})[0], 403)
+        self.assertEqual(self.request('/api/backup', headers={'Sec-Fetch-Mode': 'cors',
+                                                              'Sec-Fetch-Site': 'same-origin'})[0], 200)
+        other_alias = self.base.replace('127.0.0.1', 'localhost')
+        self.assertEqual(self.request('/api/backup', headers={'Origin': other_alias})[0], 403)
+
+    def test_ambiguous_settings_are_rejected_without_applying_them(self):
+        before = self.engine.public()['config']
+        for body in (b'{"automatic":false,"automatic":true}', b'{"folders":[{"enabled":false,"enabled":true}]}',
+                     b'{"settleSeconds":NaN}', b'{"maxFileMiB":Infinity}'):
+            self.assertEqual(self.post(body)[0], 400)
+        self.assertEqual(self.engine.public()['config'], before)
+
     def test_body_limits_types_and_errors_do_not_change_settings(self):
         before = self.engine.public()['config']
         for body in [b'{', b'[]', b'null', b'\xff']:
