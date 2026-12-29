@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.9.0 - 2026-12-29
+
+- Export Windows folder settings, schedules and upload records without session credentials. Restore to a fresh, paused profile with a separate login and explicit confirmation.
+- Keep cloud-only files safe from mirror deletion until their local counterparts have been recorded on the new installation. Android receives the matching version number.
+
 ## 1.8.2 - 2026-12-29
 
 - Keep daily retries for nonempty files running when the cloud repeatedly fails to allocate empty uploads. Report the deferred items separately and retry them on the next run.

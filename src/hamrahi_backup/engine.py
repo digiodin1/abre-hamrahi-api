@@ -775,6 +775,10 @@ class BackupManager:
         result['automatic'] = data.get('automatic', False) is True
         result['syncOnChange'] = data.get('syncOnChange', True) is True
         result['automaticPaused'] = data.get('automaticPaused', False) is True
+        if 'recoveryPending' in data:
+            result['recoveryPending'] = data['recoveryPending'] is not False
+            if result['recoveryPending']:
+                result['automaticPaused'] = True
         result['verifyUploads'] = data.get('verifyUploads', True) is True
         result['startupEnabled'] = data.get('startupEnabled', False) is True
         excludes = data.get('exclude', DEFAULT_EXCLUDES)
@@ -867,6 +871,12 @@ class BackupManager:
             if self.state['busy']:
                 raise BackupError('تا پایان کار جاری صبر کنید.', 409)
             result = self.validate_config(data)
+            if 'recoveryPending' in self.config:
+                result['recoveryPending'] = self.config['recoveryPending']
+                if result['recoveryPending']:
+                    result['automaticPaused'] = True
+            else:
+                result.pop('recoveryPending', None)
             startup_changed = result['startupEnabled'] != self.config.get('startupEnabled', False)
             previous_startup = self.startup.read() if startup_changed else None
             if startup_changed:
@@ -1315,6 +1325,8 @@ class BackupManager:
         self.state['nextSync'] = min(deadlines) if ready and deadlines else None
 
     def start(self, action, trigger='manual', only_paths=None, deep=False, only_jobs=None):
+        if self.config.get('recoveryPending') and action in ('sync', 'test'):
+            raise BackupError('در تنظیمات، حساب و مسیر پوشه‌های بازیابی‌شده را تأیید کنید.', 409)
         if self.updater.installing or (action != 'preview' and self.updater.snapshot().get('mandatory')):
             raise BackupError('مهلت ۳۰روزهٔ به‌روزرسانی پایان یافته است؛ ابتدا نسخهٔ جدید را نصب کنید.', 426)
         if action not in ('preview', 'sync', 'audit', 'test', 'connection'):
@@ -1544,6 +1556,8 @@ class BackupManager:
         return digest.hexdigest(), target.stat().st_size, before.st_mtime_ns, sqlite
 
     def sync(self, preview=False, verify_existing=True, only_paths=None, only_jobs=None):
+        if not preview and self.config.get('recoveryPending'):
+            raise BackupError('پوشه‌های بازیابی‌شده هنوز تأیید نشده‌اند.', 409)
         config = json.loads(json.dumps(self.config))
         audit_generation = self.change_generation
         folders = [x for x in config['folders'] if x['enabled'] and (only_jobs is None or x['id'] in only_jobs)]
@@ -2299,6 +2313,14 @@ class BackupManager:
         if action in ('pause', 'resume'):
             with self.lock:
                 config = self.config | {'automaticPaused': action == 'pause'}
+                if action == 'resume' and self.config.get('recoveryPending'):
+                    if not self.client.tokens:
+                        raise BackupError('ابتدا به حساب قبلی ابر همراهی وارد شوید.', 401)
+                    if data.get('confirmRecovery') is not True or self.state['busy']:
+                        raise BackupError('پس از بررسی پوشه‌ها و پایان کار جاری، بازیابی را تأیید کنید.', 409)
+                    from .recovery import validate_sources
+                    validate_sources(config)
+                    config['recoveryPending'] = False
                 atomic_json(self.config_path, config)
                 self.config = config
                 if action == 'resume' and self.config['automatic']:

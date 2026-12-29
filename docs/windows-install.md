@@ -24,6 +24,24 @@ Upgrade by closing the application and running the newer setup. The installer re
 
 The executable and setup are currently unsigned. SHA-256 checksums accompany release assets for integrity verification. No antivirus or Windows security settings need changing. Builds are tested on the available Windows host using an isolated directory and profile, with Python removed from PATH; this is not certification on every supported Windows build. Account login and real provider access still require internet and the user's own Abrehamrahi account.
 
+## بازیابی پس از نصب ویندوز
+
+۱. پیش از فرمت، فایل‌های اصلی را جداگانه روی دیسک دیگری ذخیره کنید. بستهٔ انتقال شامل نام‌ها، مسیرها، زمان‌بندی و فهرست ارسال است؛ محتوا و نشست ورود را ندارد. آن را خصوصی نگه دارید.
+
+۲. در PowerShell از نسخهٔ نصب‌شده خروجی بگیرید. مسیر آخر را به پوشه‌ای جدید و بیرون از پوشه‌های سینک تغییر دهید:
+
+~~~powershell
+& "$env:LOCALAPPDATA\Programs\AbreHamrahiAPI\AbreHamrahiAPI.exe" --export-profile "E:\Abre-Recovery"
+~~~
+
+۳. پس از نصب ویندوز، فایل‌ها را به مسیر اصلی بازگردانید. برنامه را نصب کنید و در پایان نصب گزینهٔ بازکردن برنامه را بردارید. اگر برنامه باز است، از تنظیمات خارج شوید. در ویندوز تازه، دستور زیر را با مسیر بستهٔ خود اجرا کنید:
+
+~~~powershell
+& "$env:LOCALAPPDATA\Programs\AbreHamrahiAPI\AbreHamrahiAPI.exe" --recover-profile "E:\Abre-Recovery"
+~~~
+
+۴. دوباره به حساب قبلی وارد شوید. مقصد ابر و مسیر پوشه‌ها را بررسی کنید. اگر حرف درایو تغییر کرده، پیش از تأیید مسیرها را اصلاح کنید. در تنظیمات، اجرای هنگام ورود به ویندوز را در صورت نیاز فعال و ذخیره کنید. سپس «تأیید پوشه‌ها و ادامه» را بزنید. پروفایل موجود جایگزین نمی‌شود.
+
 ## Rebuild
 
 Use Windows x64 with Python 3.14 and a separate build virtual environment. From the repository root:

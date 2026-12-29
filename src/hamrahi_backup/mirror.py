@@ -13,6 +13,9 @@ def prune_cloud(manager, job, config, layout, run, result, identity):
     with os.scandir(root) as entries:
         next(entries, None)
     parent = layout.parent(job, Path('inventory'))
+    recovered = 'recoveryPending' in config
+    protected = 0
+    emptied = set()
     pending, directories = [(parent, Path())], []
     visited = set()
     while pending:
@@ -38,6 +41,14 @@ def prune_cloud(manager, job, config, layout, run, result, identity):
                 continue
             except FileNotFoundError:
                 pass
+            if recovered:
+                with manager.db() as database:
+                    seen = database.execute(
+                        'SELECT 1 FROM source_fingerprints WHERE job=? AND rel=?',
+                        (job['id'], path.as_posix())).fetchone()
+                if not seen:
+                    protected += 1
+                    continue
             current_root = root.stat()
             if identity != (current_root.st_dev, current_root.st_ino):
                 raise BackupError('پوشهٔ محلی حین سینک جابه‌جا شد؛ حذف ابری متوقف شد.')
@@ -48,6 +59,8 @@ def prune_cloud(manager, job, config, layout, run, result, identity):
                 manager.record_item(run, source, 'error', int(item.get('size', 0)), error=str(error), remote_id=item['id'])
                 raise
             layout.listing(owner).pop(item['name'], None)
+            if recovered:
+                emptied.update(source.parents)
             with manager.db() as database:
                 database.execute('DELETE FROM files WHERE job=? AND rel=? AND remote_id=?',
                                  (job['id'], path.as_posix(), item['id']))
@@ -55,6 +68,9 @@ def prune_cloud(manager, job, config, layout, run, result, identity):
                                  (job['id'], path.as_posix()))
             result['trashed'] = result.get('trashed', 0) + 1
             manager.record_item(run, source, 'trashed', int(item.get('size', 0)), remote_id=item['id'])
+    if protected:
+        result.setdefault('warnings', []).append(
+            f'{protected:,} فایل ابری پس از بازیابی هنوز روی این سیستم دیده نشده و از حذف محافظت شد.')
     for item, source in reversed(directories):
         manager.cancelled()
         try:
@@ -62,6 +78,8 @@ def prune_cloud(manager, job, config, layout, run, result, identity):
             continue
         except FileNotFoundError:
             pass
+        if recovered and source not in emptied:
+            continue
         if manager.client.list_folder(item['id']):
             continue
         current_root = root.stat()

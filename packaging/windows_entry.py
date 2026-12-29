@@ -19,6 +19,30 @@ def main():
         if getattr(sys, stream) is None:
             setattr(sys, stream, open(os.devnull, 'w', encoding='utf-8'))
     args = sys.argv[1:]
+    if args[:1] in (['--recover-profile'], ['--export-profile']):
+        from hamrahi_backup.engine import BackupError
+        from hamrahi_backup.profile import load_profile
+        from hamrahi_backup.recovery import export_profile, restore_profile
+        if len(args) != 2:
+            return 2
+        title = 'Abre Hamrahi API'
+        try:
+            if args[0] == '--export-profile':
+                directory, port = load_profile(default_data_dir())
+                export_profile(directory, port, Path(args[1]))
+                ctypes.windll.user32.MessageBoxW(None, 'بستهٔ تنظیمات و سابقهٔ ارسال آماده شد؛ فایل‌های اصلی را جداگانه کپی کنید.', title, 0x40)
+                return 0
+            if ctypes.windll.user32.MessageBoxW(None,
+                    'تنظیمات و فهرست ارسال از بستهٔ شخصی بازیابی شوند؟ فقط بستهٔ خودتان را باز کنید. سینک تا تأیید پوشه‌ها متوقف می‌ماند.',
+                    title, 0x124) != 6:
+                return 1
+            directory, port = restore_profile(default_data_dir(), Path(args[1]))
+        except Exception as error:
+            message = str(error) if isinstance(error, BackupError) else 'بسته معتبر نیست یا برنامه باز است. از تنظیمات خارج شوید و بستهٔ اصلی را بررسی کنید.'
+            ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+            return 1
+        ctypes.windll.user32.MessageBoxW(None, 'بازیابی انجام شد. پس از ورود، مسیرها و اجرای خودکار ویندوز را در تنظیمات بررسی و تأیید کنید.', title, 0x40)
+        return open_panel(directory, port)
     if args[:1] == ['--folder-picker']:
         if len(args) != 2:
             return 2

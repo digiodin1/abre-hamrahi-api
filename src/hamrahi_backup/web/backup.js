@@ -80,6 +80,13 @@ function renderControls() {
   $('startup').disabled = busy || pending || !model?.startup?.supported;
   $('pause-sync').hidden = !model?.config.automatic || !!model?.config.automaticPaused;
   $('resume-sync').hidden = !model?.config.automatic || !model?.config.automaticPaused;
+  const recovering = !!model?.config.recoveryPending;
+  $('resume-sync').textContent = recovering ? 'تأیید پوشه‌ها و ادامه' : 'ادامهٔ سینک';
+  if (recovering) {
+    $('resume-sync').hidden = false;
+    $('resume-sync').disabled ||= !auth || dirty;
+    for (const id of ['sync','test','repair-audit']) $(id).disabled = true;
+  }
   $('pause-sync').disabled = pending;
   $('cancel').hidden = !busy;
   $('cancel').disabled = pending;
@@ -282,6 +289,10 @@ function render() {
   $('schedule-state').textContent = c.automatic ? (c.automaticPaused?'متوقف':[instant?(c.syncOnChange?'آنی':'دوره‌ای'):null,daily?'روزانه':null].filter(Boolean).join(' و ') || 'بدون پوشهٔ فعال') : 'خاموش';
   $('next-run').textContent = c.automatic ? (c.automaticPaused?'توقف موقت':!model.authenticated?'نیاز به ورود':s.busy?'در حال پردازش':s.nextSync?'نوبت بعد: '+date(s.nextSync*1000):'—') : 'اجرای دستی';
   $('startup-state').textContent = model.startup.error || (model.startup.registered ? 'اجرای خودکار ویندوز فعال است.' : c.startupEnabled ? 'ثبت ویندوز در دسترس نیست؛ گزینه را خاموش و دوباره روشن کنید.' : '');
+  if (c.recoveryPending) {
+    $('next-run').textContent = 'تأیید بازیابی در تنظیمات';
+    $('startup-state').textContent = 'به حساب قبلی وارد شوید، مسیر پوشه‌ها را بررسی کنید و تغییرات را پیش از تأیید ذخیره کنید.';
+  }
   renderProgress(s);
   renderGauges(s);
   renderCycle();
@@ -399,7 +410,15 @@ $('captcha-get').onclick = () => perform($('captcha-get'), async () => {
 });
 for (const action of ['logout','pause','resume','cancel']) {
   const id={pause:'pause-sync',resume:'resume-sync'}[action]||action;
-  $(id).onclick=()=>perform($(id),async()=>message((await api(action)).message));
+  $(id).onclick=()=>perform($(id),async()=>{
+    const confirmRecovery = action === 'resume' && model.config.recoveryPending;
+    if (confirmRecovery) {
+      const paths = model.config.folders.filter(folder=>folder.enabled).map(folder=>folder.path).join('\n');
+      if (!window.confirm('حساب و مسیرهای زیر درست هستند و فایل‌ها به سیستم برگشته‌اند؟\n' +
+          paths + '\nمقصد ابر: ' + model.config.remoteRoot + '\nپس از تأیید، نسخه‌های محلی می‌توانند جایگزین فایل‌های ابری شوند.')) return;
+    }
+    message((await api(action,confirmRecovery ? {confirmRecovery:true} : {})).message);
+  });
 }
 $('save').onclick=()=>perform($('save'),save);
 $('shutdown').onclick=()=>perform($('shutdown'),async()=>{
