@@ -1673,7 +1673,8 @@ class BackupManager:
                     self.update(phase='اندازه‌گیری حجم کل پوشه', current=job['path'], fileStage=None)
                     usage = local_usage(self, Path(job['path']))
                     cloud_bytes = cloud_files = 0
-                    pending_folders = [(layout.parent(job, Path('inventory')), '')]
+                    job_root = layout.parent(job, Path('inventory'))
+                    pending_folders = [(job_root, '')]
                     seen_folders = set()
                     # Without the bulk listing, walking every cloud folder here
                     # would cost thousands of requests; the audit covers it instead.
@@ -1768,9 +1769,9 @@ class BackupManager:
                             self.update(skipped=result['unchanged'],
                                         phase=f'{settled_files:,} فایل از قبل یکسان بود؛ {len(paths):,} فایل در صف')
                     if not listing_ready:
-                        paths.sort(key=lambda path: local_match(path) is not None)
+                        paths.sort(key=lambda path: (metadata[path][0] == 0, local_match(path) is not None))
                     elif not settled_files:
-                        paths.sort(key=appears_current)
+                        paths.sort(key=lambda path: (metadata[path][0] == 0, appears_current(path)))
                     cloud_by_path.clear()
                 unchanged_records = []
                 fingerprint_records = []
@@ -1781,6 +1782,7 @@ class BackupManager:
                     unchanged_records.clear()
                     fingerprint_records.clear()
                 preparation_lock, result_lock, snapshot_lock = threading.Lock(), threading.Lock(), threading.Lock()
+                download_slots = threading.BoundedSemaphore(min(4, config['uploadWorkers']))
                 outage_failures, retry_paths, retry_attempts = 0, [], {}
                 uncertain_parents, failing_directories = set(), set()
                 stop_batch = threading.Event()
@@ -1795,6 +1797,8 @@ class BackupManager:
                     self.update(phase='ساخت نسخهٔ موقت و محاسبهٔ هش', current=str(path), fileStage='snapshot')
                     try:
                         source_before = self.fingerprint(path)
+                        if not listing_ready:
+                            layout.prefetch(job_root, relative, preparation_lock, download_slots)
                         old = indexed.get(relative.as_posix())
                         previous = fingerprints.get(relative.as_posix())
                         fast = False
@@ -1864,16 +1868,18 @@ class BackupManager:
                                     if not remote.get('key'):
                                         raise BackupError('نسخهٔ ابری هم‌نام با اندازهٔ ناسازگار وجود دارد: ' + str(relative))
                                     object_id, exists = remote['id'], True
-                                    if (verify_existing and config['verifyUploads']) or not old or old[0] != digest or old[1] != object_id:
-                                        self.update(phase='بررسی نسخهٔ موجود در ابر', fileStage='verify')
-                                        from .audit import verify_object
-                                        verify_object(self, object_id, digest, size, remote, reuse=True)
                                 if not remote:
                                     need = size - int(replacement['size']) if replacement else size
                                     if remaining is not None and need > remaining:
                                         raise BackupError("ظرفیت باقی‌ماندهٔ حساب کافی نیست.", 413)
                                     if remaining is not None:
                                         remaining -= max(0, need)
+                            if remote and ((verify_existing and config['verifyUploads']) or not old
+                                           or old[0] != digest or old[1] != object_id):
+                                with download_slots:
+                                    self.cancelled()
+                                    self.update(phase='بررسی نسخهٔ موجود در ابر', fileStage='verify')
+                                    verify_object(self, object_id, digest, size, remote, reuse=True)
                             if not remote:
                                 self.cancelled()
                                 self.update(phase='ارسال فایل', fileStage='upload')
@@ -1885,9 +1891,10 @@ class BackupManager:
                                 object_id = uploaded['id']
                                 cloud_volume(size - int(replacement['size']) if replacement else size, 0 if replacement else 1)
                                 if config['verifyUploads']:
-                                    self.update(phase='دریافت مجدد و بررسی SHA-256', fileStage='verify')
-                                    from .audit import verify_object
-                                    verify_object(self, object_id, digest, size, uploaded)
+                                    with download_slots:
+                                        self.cancelled()
+                                        self.update(phase='دریافت مجدد و بررسی SHA-256', fileStage='verify')
+                                        verify_object(self, object_id, digest, size, uploaded)
                                 with preparation_lock:
                                     # Another worker may have dropped this
                                     # folder's cache after its own transient
@@ -1896,8 +1903,9 @@ class BackupManager:
                         elif preview:
                             exists = bool(old and old[0] == digest)
                         with result_lock:
-                            entry = {'path': relative.as_posix(), 'sha256': digest, 'size': size,
-                                     'remoteId': object_id, 'remoteName': filename, 'sqliteSnapshot': is_sqlite}
+                            if not preview and config['syncBehavior'] != 'mirror':
+                                manifest.append({'path': relative.as_posix(), 'sha256': digest, 'size': size,
+                                                 'remoteId': object_id, 'remoteName': filename, 'sqliteSnapshot': is_sqlite})
                             if not preview:
                                 self.update(fileStage='record', phase='ثبت نتیجهٔ فایل')
                                 stable = source_before == self.fingerprint(path)
@@ -1907,7 +1915,7 @@ class BackupManager:
                                     unchanged_records.append(record)
                                     if stable:
                                         fingerprint_records.append(fingerprint)
-                                    if len(unchanged_records) >= 32:
+                                    if len(unchanged_records) >= 256:
                                         flush_unchanged()
                                 else:
                                     with self.db() as db:
@@ -1918,7 +1926,6 @@ class BackupManager:
                                             db.execute('INSERT OR REPLACE INTO source_fingerprints VALUES (?,?,?,?,?,?,?)', fingerprint)
                             else:
                                 self.record_item(run, path, 'unchanged' if exists else 'preview', size)
-                            manifest.append(entry)
                             result['files'] += 1
                             if exists:
                                 result['unchanged'] += 1

@@ -4,6 +4,7 @@ Never overwrite or delete an object. Only locally indexed, hash-verified files
 can be renamed or moved. A failed upload leaves its predecessor in history.
 """
 import hashlib
+import threading
 
 METADATA = '_abre-backup-data'
 
@@ -15,6 +16,7 @@ class CloudLayout:
         self.cache = {}
         self.listings = {}
         self.conflicts = {}
+        self.read_locks = [threading.Lock() for index in range(32)]
         self.degraded = False
         self.last_error = None
         self.verifier = verifier or (lambda item, digest, size: self.client.verify(
@@ -52,6 +54,32 @@ class CloudLayout:
         self.conflicts.pop(parent, None)
         for key in [key for key in self.cache if key[0] == parent]:
             del self.cache[key]
+
+    def prefetch(self, owner, relative, guard, slots):
+        """Read existing folders concurrently; keep all layout mutations under the caller's lock."""
+        for name in (*relative.parts[:-1], None):
+            self.cancelled()
+            with guard:
+                listing = self.listings.get(owner)
+            if listing is None:
+                with self.read_locks[hash(owner) % len(self.read_locks)]:
+                    with guard:
+                        listing = self.listings.get(owner)
+                    if listing is None:
+                        with slots:
+                            self.cancelled()
+                            items, conflicts = self.unique_names(self.client.list_folder(owner))
+                        with guard:
+                            if owner not in self.listings:
+                                self.listings[owner], self.conflicts[owner] = items, conflicts
+                            listing = self.listings[owner]
+            if name is None:
+                return
+            with guard:
+                child = listing.get(name)
+                if not child or child.get('key'):
+                    return
+                owner = child['id']
 
     def prime(self, parent, progress=None):
         """Warm one recursive listing so later lookups stay local.

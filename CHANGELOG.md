@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.1 - 2026-12-29
+
+- Desktop: read independent cloud directories concurrently when bulk listing fails. Run existing-file verification downloads outside the shared layout lock with up to four concurrent reads.
+- Complete nonempty files first in the daily queue, including previously indexed files missing in the cloud. Empty files remain eligible for upload and retry.
+- Batch more unchanged records and avoid building unused recovery manifests in mirror mode. Android receives the matching release version.
+
 ## 1.8.0 - 2026-12-28
 
 - Windows: use a fresh directory listing shared by unconfirmed writes between retry passes. Prioritize other directories when consecutive failures are confined to one destination.

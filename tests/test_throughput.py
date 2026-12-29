@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -78,6 +79,80 @@ class SyncHarness(unittest.TestCase):
 
 
 class ThroughputTests(SyncHarness):
+
+    def test_independent_existing_downloads_overlap_and_both_are_checked(self):
+        self.publish(2)
+        self.manager.sync()
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 2, 'verifyUploads': True})
+        ready = threading.Barrier(2, timeout=5)
+        verify = self.cloud.verify
+
+        def verify_together(*args, **kwargs):
+            ready.wait()
+            return verify(*args, **kwargs)
+
+        with patch.object(self.cloud, 'verify', side_effect=verify_together):
+            self.manager.sync()
+        self.assertTrue(self.manager.state['lastResult']['ok'])
+        self.assertEqual(self.cloud.verifications, 2)
+        self.assertEqual(self.cloud.uploads, 2)
+
+    def test_fallback_reads_independent_destinations_in_parallel(self):
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 2})
+        for folder in ('first', 'second'):
+            target = self.source / folder
+            target.mkdir()
+            (target / 'item').write_bytes(b'original')
+        self.manager.sync()
+        owners = {item['parent'] for item in self.files()}
+        for folder in ('first', 'second'):
+            (self.source / folder / 'new').write_bytes(b'new content')
+        self.cloud.tree_failures = 99
+        self.manager.state['trigger'] = 'daily'
+        ready = threading.Barrier(2, timeout=5)
+        guard = threading.Lock()
+        listing = self.cloud.list_folder
+
+        def list_together(owner=None):
+            with guard:
+                first_visit = owner in owners
+                owners.discard(owner)
+            if first_visit:
+                ready.wait()
+            return listing(owner)
+
+        with patch.object(self.cloud, 'list_folder', side_effect=list_together):
+            self.manager.sync()
+        self.assertFalse(owners)
+        self.assertEqual(self.statuses(), {'ok': 2, 'unchanged': 2})
+        self.assertEqual(len(self.files()), 4)
+
+    def test_empty_upload_outage_cannot_starve_missing_indexed_files(self):
+        self.publish(3)
+        self.manager.sync()
+        del self.cloud.objects[self.files()[0]['id']]
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 1})
+        self.manager.state['trigger'] = 'daily'
+        self.cloud.tree_failures = 99
+        for number in range(20):
+            (self.source / f'empty-{number}').touch()
+        original_upload = self.cloud.upload
+
+        def reject_empty(path, *args, **kwargs):
+            if not path.stat().st_size:
+                raise cb.BackupError('empty object unavailable', 503)
+            return original_upload(path, *args, **kwargs)
+
+        with patch.object(self.cloud, 'upload', side_effect=reject_empty), patch.object(cb, 'OUTAGE_MAX_PAUSES', 1):
+            self.manager.sync()
+        statuses = self.statuses()
+        self.assertEqual(statuses['unchanged'], 2)
+        self.assertEqual(statuses['ok'], 1)
+        self.assertEqual(statuses.get('error', 0) + statuses.get('deferred', 0), 20)
+        self.assertFalse(self.manager.state['lastResult']['ok'])
+        self.manager.sync()
+        self.assertEqual(self.statuses(), {'ok': 20, 'unchanged': 3})
+        self.assertEqual(len(self.files()), 23)
 
     def test_one_transient_error_never_ends_the_run_as_failed(self):
         self.publish()
