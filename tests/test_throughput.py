@@ -80,6 +80,50 @@ class SyncHarness(unittest.TestCase):
 
 class ThroughputTests(SyncHarness):
 
+    def test_zero_byte_allocation_failure_does_not_block_retry_of_real_content(self):
+        self.manager.save_config(self.manager.config | {'uploadWorkers': 1})
+        self.manager.state['trigger'] = 'daily'
+        self.publish(2)
+        for number in range(60):
+            (self.source / f'blank-{number}').touch()
+        calls = []
+        upload = self.cloud.upload
+
+        def outage(path, name, parent, **kwargs):
+            calls.append(name)
+            if name.startswith('blank-'):
+                raise cb.EmptyUploadUnavailable('zero bytes unavailable', 502)
+            if calls.count(name) == 1:
+                raise cb.BackupError('first attempt interrupted', 502)
+            return upload(path, name, parent, **kwargs)
+
+        with patch.object(self.cloud, 'upload', side_effect=outage):
+            self.manager.sync()
+        result = self.manager.state['lastResult']
+        self.assertFalse(result['ok'])
+        self.assertEqual(result['completedJobs'], [])
+        self.assertEqual(self.statuses(), {'ok': 2, 'deferred': 60})
+        self.assertEqual(sum(name.startswith('blank-') for name in calls), 3)
+        self.assertTrue(any('صفر بایتی' in text for text in result['warnings']))
+        self.manager.sync()
+        self.assertTrue(self.manager.state['lastResult']['ok'])
+        self.assertEqual(self.statuses(), {'unchanged': 2, 'ok': 60})
+        self.assertEqual(len(self.files()), 62)
+
+    def test_deferral_does_not_cross_folder_boundaries_or_expand_sql_wildcards(self):
+        root = self.base / 'نمونه_%'
+        sibling = self.base / 'نمونه_%_other'
+        unrelated = self.base / 'نمونهABC'
+        for folder in (root, sibling, unrelated):
+            self.manager.record_item('current', folder / 'file', 'queued', 0)
+        self.manager.record_item('current', root / 'done', 'ok', 0)
+        self.manager.record_item('earlier', root / 'file', 'queued', 0)
+        self.assertEqual(self.manager.settle_pending('current', root, 'retry', 'empty'), 1)
+        with self.manager.db() as database:
+            rows = database.execute('SELECT path,status,error FROM run_items WHERE run=?', ('current',)).fetchall()
+        self.assertIn((str(root / 'file'), 'deferred', 'empty'), rows)
+        self.assertEqual(sum(row[1] == 'queued' for row in rows), 2)
+
     def test_independent_existing_downloads_overlap_and_both_are_checked(self):
         self.publish(2)
         self.manager.sync()
@@ -225,6 +269,24 @@ class ThroughputTests(SyncHarness):
         self.assertTrue(result['ok'], result['errors'])
         self.assertFalse([item for item in result.get('warnings', []) if 'فهرست یکجای ابر' in str(item)])
         self.assertEqual(self.cloud.tree_calls, 3)
+
+    def test_exhausted_late_page_does_not_restart_large_inventory(self):
+        self.publish(3)
+        self.manager.sync()
+        missing = self.files()[0]
+        del self.cloud.objects[missing['id']]
+        self.manager.state['trigger'] = 'daily'
+
+        def failed_page(owner, progress):
+            progress(121, 230)
+            raise cb.BackupError('page retries exhausted', 502)
+
+        with patch.object(self.cloud, 'list_tree', side_effect=failed_page) as listing:
+            self.manager.sync()
+        self.assertEqual(listing.call_count, 1)
+        self.assertEqual(self.statuses(), {'ok': 1, 'unchanged': 2})
+        self.assertTrue(self.manager.state['lastResult']['ok'])
+        self.assertEqual(len(self.files()), 3)
 
     def test_unconfirmed_writes_share_one_fresh_listing_per_directory(self):
         self.publish(7)

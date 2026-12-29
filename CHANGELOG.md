@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.2 - 2026-12-29
+
+- Keep daily retries for nonempty files running when the cloud repeatedly fails to allocate empty uploads. Report the deferred items separately and retry them on the next run.
+- Bound listing requests by the reported count, follow actual pagination and fall back to folder reads after a late page failure. Update pending rows in one scoped database operation.
+- Retry incomplete verification downloads with fresh metadata. Full-length content mismatches remain errors. Android receives the matching release version.
+
 ## 1.8.1 - 2026-12-29
 
 - Desktop: read independent cloud directories concurrently when bulk listing fails. Run existing-file verification downloads outside the shared layout lock with up to four concurrent reads.

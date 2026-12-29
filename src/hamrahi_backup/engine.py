@@ -58,6 +58,10 @@ class SyncWindowEnded(BackupError):
         super().__init__('بازهٔ سینک روزانه تمام شد؛ فایل‌های باقی‌مانده در نوبت بعد بررسی می‌شوند.')
 
 
+class EmptyUploadUnavailable(BackupError):
+    """The provider rejected allocation before an empty object could be sent."""
+
+
 class FileChanged(BackupError):
     """The source file moved on while it was being read; retry, never fail the run."""
 
@@ -415,36 +419,31 @@ class HamrahiClient:
         if parent is not None:
             params['parent'] = parent
         first = self._page(params, 0)
-        pages = {0: first}
-        if first.get('next'):
-            count = first.get('count')
-            known = type(count) is int and 0 <= count <= self.LIST_PAGE * 5000
-            horizon = max(1, min(-(-count // self.LIST_PAGE) if known else 2, 5000))
-            while True:
-                wave = [index for index in range(1, horizon) if index not in pages][:self.LIST_WORKERS]
-                if wave:
-                    with ThreadPoolExecutor(max_workers=len(wave), thread_name_prefix='cloud-list') as executor:
-                        fetched = list(executor.map(
-                            lambda index: self._page(params, index * self.LIST_PAGE), wave))
-                    for index, result in zip(wave, fetched):
-                        pages[index] = result
-                    if progress:
-                        progress(len(pages), max(horizon, len(pages)))
-                highest = max(pages)
-                top = pages[highest]
-                if not top.get('next'):
-                    break
-                if not top['results']:
+        items = self._page_items(first)
+        count = first.get('count')
+        known = type(count) is int and 0 <= count <= self.LIST_PAGE * 5000
+        page_count = math.ceil(count / self.LIST_PAGE) if known else 1
+        page, index = first, 1
+        with ThreadPoolExecutor(max_workers=self.LIST_WORKERS, thread_name_prefix='cloud-list') as executor:
+            while page.get('next'):
+                if not page['results']:
                     raise BackupError('صفحه‌بندی فهرست ابری معتبر نیست.')
-                horizon = highest + 1 + (self.LIST_WORKERS if known else 1)
-                if horizon > 5000:
+                if index >= 5000:
                     raise BackupError('صفحه‌بندی فهرست ابری از حد مجاز بیشتر شد.', 503)
-        items = []
-        for index in sorted(pages):
-            result = pages[index]
-            items.extend(self._page_items(result))
-            if not result.get('next'):
-                break
+                end = min(index + self.LIST_WORKERS, max(index + 1, page_count))
+                pending = [executor.submit(self._page, params, number * self.LIST_PAGE)
+                           for number in range(index, end)]
+                for future in pending:
+                    if not page.get('next'):
+                        future.cancel()
+                        continue
+                    page = future.result()
+                    if page.get('next') and not page['results']:
+                        raise BackupError('صفحه‌بندی فهرست ابری معتبر نیست.')
+                    items.extend(self._page_items(page))
+                    index += 1
+                if progress:
+                    progress(index, max(page_count, index))
         self.last_error = None
         return items
 
@@ -512,7 +511,12 @@ class HamrahiClient:
     def upload(self, path, name, parent, progress=lambda value: None, cancelled=lambda: None, replace=None):
         cancelled()
         size = path.stat().st_size
-        info = self.start_upload(size)
+        try:
+            info = self.start_upload(size)
+        except BackupError as error:
+            if size == 0 and error.status in (500, 502, 503, 504):
+                raise EmptyUploadUnavailable(str(error), error.status) from error
+            raise
         urls, chunk = info.get('signed_urls'), info.get('chunk_size')
         if (not isinstance(urls, list) or not urls or not isinstance(chunk, int) or chunk <= 0
                 or len(urls) != max(1, math.ceil(size / chunk)) or not info.get('key') or not info.get('upload_id')):
@@ -632,7 +636,9 @@ class HamrahiClient:
                     digest.update(block)
         except (urllib.error.URLError, TimeoutError, OSError):
             raise BackupError('دریافت مجدد فایل برای آزمون صحت ناموفق بود.', 502) from None
-        if length != expected_size or digest.hexdigest() != expected_hash:
+        if length != expected_size:
+            raise BackupError('دریافت فایل پیش از رسیدن به اندازهٔ مورد انتظار قطع شد.', 502)
+        if digest.hexdigest() != expected_hash:
             raise BackupError('هش SHA-256 فایل بازیابی‌شده با فایل اصلی برابر نیست.')
         return result
 
@@ -1027,20 +1033,19 @@ class BackupManager:
             db.execute('INSERT OR REPLACE INTO run_items VALUES (?,?,?,?,?,?)',
                        (run, str(path), status, size, error, remote_id))
 
-    def settle_pending(self, run, root, message):
+    def settle_pending(self, run, root, message, empty_message=None):
         """Defer rows a paused or aborted batch never reached.
 
         Only paths under the finished folder are touched so the rows of a
         folder that is still scanning stay untouched.
         """
-        root = Path(root)
+        prefix = os.path.join(str(root), '')
         with self.db() as db:
-            rows = [[message, run, path] for (path,) in db.execute(
-                "SELECT path FROM run_items WHERE run=? AND status IN ('queued','processing')", (run,))
-                if within(Path(path), root)]
-            if rows:
-                db.executemany("UPDATE run_items SET status='deferred',error=? WHERE run=? AND path=?", rows)
-        return len(rows)
+            updated = db.execute(
+                "UPDATE run_items SET status='deferred',error=CASE WHEN size=0 THEN ? ELSE ? END "
+                "WHERE run=? AND status IN ('queued','processing') AND substr(path,1,?)=?",
+                (empty_message or message, message, run, len(prefix), prefix))
+            return updated.rowcount
 
     @staticmethod
     def file_size(path):
@@ -1645,6 +1650,12 @@ class BackupManager:
                 listing_ready = True
                 if paths and not preview and not only_paths and hasattr(self.client, 'list_tree'):
                     self.update(phase='دریافت فهرست پوشهٔ ابری', current=job['path'])
+                    listed_pages = 0
+                    def listing_progress(done, total):
+                        nonlocal listed_pages
+                        self.cancelled()
+                        listed_pages = done
+                        self.update(phase=f'دریافت فهرست ابری: صفحهٔ {done:,} از {total:,}', current=job['path'])
                     # A listing hiccup used to degrade the whole night to
                     # per-folder reads; give the bulk read a few fair chances.
                     for attempt, delay in enumerate((0, *OUTAGE_PAUSE_SECONDS[:2])):
@@ -1653,11 +1664,8 @@ class BackupManager:
                             while time.monotonic() < deadline:
                                 self.cancelled()
                                 time.sleep(min(1, max(0, deadline - time.monotonic())))
-                        listing_ready = layout.prime(
-                            layout.parent(job, Path('inventory')),
-                            progress=lambda done, total: self.update(
-                                phase=f'دریافت فهرست ابری: صفحهٔ {done:,} از {total:,}', current=job['path']))
-                        if listing_ready:
+                        listing_ready = layout.prime(layout.parent(job, Path('inventory')), progress=listing_progress)
+                        if listing_ready or listed_pages >= 7:
                             break
                         self.update(phase='فهرست ابری ناقص بود؛ تلاش دوباره', current=job['path'])
                     if not listing_ready:
@@ -1784,10 +1792,11 @@ class BackupManager:
                 preparation_lock, result_lock, snapshot_lock = threading.Lock(), threading.Lock(), threading.Lock()
                 download_slots = threading.BoundedSemaphore(min(4, config['uploadWorkers']))
                 outage_failures, retry_paths, retry_attempts = 0, [], {}
+                empty_failures, empty_suspended = 0, threading.Event()
                 uncertain_parents, failing_directories = set(), set()
                 stop_batch = threading.Event()
                 def process_path(path):
-                    nonlocal remaining, outage_failures
+                    nonlocal remaining, outage_failures, empty_failures
                     if stop_batch.is_set():
                         return path
                     staged = Path(staging) / uuid.uuid4().hex
@@ -1882,11 +1891,16 @@ class BackupManager:
                                     verify_object(self, object_id, digest, size, remote, reuse=True)
                             if not remote:
                                 self.cancelled()
+                                if size == 0 and empty_suspended.is_set():
+                                    return
                                 self.update(phase='ارسال فایل', fileStage='upload')
                                 self.record_item(run, path, 'processing', size)
                                 upload_progress(path, active=True)
                                 uploaded = self.client.upload(staged, filename, parent, cancelled=self.cancelled,
                                                               progress=lambda sent: upload_progress(path, sent), replace=replacement)
+                                if size == 0:
+                                    with result_lock:
+                                        empty_failures = 0
                                 upload_progress(path, sent=size, active=False)
                                 object_id = uploaded['id']
                                 cloud_volume(size - int(replacement['size']) if replacement else size, 0 if replacement else 1)
@@ -1950,7 +1964,19 @@ class BackupManager:
                         message = str(error) if isinstance(error, BackupError) else 'خواندن یا snapshot فایل ناموفق بود: ' + str(path)
                         status = error.status if isinstance(error, BackupError) else None
                         retryable = False
-                        if status in TRANSIENT_STATUS:
+                        if isinstance(error, EmptyUploadUnavailable) and metadata is not None:
+                            with result_lock:
+                                empty_failures += 1
+                                if empty_failures >= 3:
+                                    empty_suspended.set()
+                                if empty_suspended.is_set():
+                                    return
+                                attempts = retry_attempts.get(path, 0)
+                                if attempts < TRANSIENT_RETRIES:
+                                    retry_attempts[path] = attempts + 1
+                                    retry_paths.append(path)
+                                    return
+                        elif status in TRANSIENT_STATUS:
                             with result_lock:
                                 if parent is not None:
                                     uncertain_parents.add(parent)
@@ -1993,11 +2019,16 @@ class BackupManager:
                     with ThreadPoolExecutor(max_workers=config['uploadWorkers'], thread_name_prefix="cloud-file") as executor:
                         remaining_paths, pending = iter(batch), set()
                         def submit_next():
-                            if stop_batch.is_set():
-                                return
-                            candidate = next(remaining_paths, None)
-                            if candidate is not None:
+                            while not stop_batch.is_set():
+                                candidate = next(remaining_paths, None)
+                                if candidate is None:
+                                    return
+                                if (empty_suspended.is_set() and metadata[candidate][0] == 0
+                                        and candidate.relative_to(root).as_posix() not in indexed):
+                                    self.cancelled()
+                                    continue
                                 pending.add(executor.submit(process_path, candidate))
+                                return
                         for worker_number in range(config['uploadWorkers']):
                             submit_next()
                         while pending:
@@ -2035,8 +2066,12 @@ class BackupManager:
                             blocked = next(iter(failing_directories))
                             batch.sort(key=lambda candidate: candidate.parent == blocked)
                     flush_unchanged()
+                    empty_message = None
+                    if empty_suspended.is_set():
+                        empty_message = 'ابر شروع ارسال فایل صفر بایتی را چند بار نپذیرفت؛ در نوبت بعد دوباره تلاش می‌شود.'
+                        result.setdefault('warnings', []).append(empty_message)
                     deferred = self.settle_pending(
-                        run, root, 'سرویس ابر موقتاً پاسخ نداد؛ این فایل در ادامهٔ خودکار بررسی می‌شود.')
+                        run, root, 'سرویس ابر موقتاً پاسخ نداد؛ این فایل در ادامهٔ خودکار بررسی می‌شود.', empty_message)
                     if deferred:
                         result['deferred'] = result.get('deferred', 0) + deferred
                         result.setdefault('warnings', []).append(

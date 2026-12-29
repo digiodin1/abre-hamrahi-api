@@ -2,7 +2,7 @@
   "name": "abre-hamrahi-api",
   "owner": "internal",
   "kind": "local-backup-panel",
-  "description": "Windows and Android folder sync with instant or daily schedules, guarded cloud trash, live quota and tray controls. The desktop engine bounds parallel folder reads and verification downloads. The dashboard tracks daily runs, failures and pending work.",
+  "description": "Windows and Android folder sync with instant or daily schedules, guarded cloud trash, live quota and tray controls. Desktop sync bounds parallel reads and isolates repeated empty upload failures. The dashboard tracks daily runs, failures and pending work.",
   "panels": [{"label": "داشبورد ابرهمراهی", "url": "http://127.0.0.1:8799/"}],
   "entrypoints": [
     "src/hamrahi_backup/cli.py",

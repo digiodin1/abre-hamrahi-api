@@ -1,5 +1,6 @@
 """Regression tests for the failure modes that stopped nightly syncs."""
 import io
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -28,6 +29,56 @@ class ParallelListingTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_last_parallel_wave_never_asks_past_the_announced_count(self):
+        requested = []
+
+        def api(method, path, *args, **kwargs):
+            offset = int(path.rsplit('offset=', 1)[1])
+            requested.append(offset)
+            if offset >= 7300:
+                raise cb.BackupError('past end of listing', 500)
+            return page_result(offset, 7300, 7300)
+
+        self.client._json_once = api
+        with patch.object(cb.time, 'sleep'):
+            self.assertEqual(len(self.client.list_tree(7)), 7300)
+        self.assertEqual(sorted(requested), list(range(0, 8000, 1000)))
+
+    def test_count_too_high_cannot_invalidate_a_completed_listing(self):
+        def api(method, path, *args, **kwargs):
+            offset = int(path.rsplit('offset=', 1)[1])
+            if offset >= 2000:
+                raise cb.BackupError('no such page', 500)
+            return page_result(offset, 2000, 2000) | {'count': 9000}
+
+        self.client._json_once = api
+        with patch.object(cb.time, 'sleep'):
+            self.assertEqual(len(self.client.list_tree(7)), 2000)
+
+    def test_truncated_download_retries_with_fresh_url_but_wrong_content_fails(self):
+        metadata = {'id': 7, 'download_url': 'https://storage.example.org/test'}
+        digest = hashlib.sha256(b'correct').hexdigest()
+        with patch.object(cb, 'check_transfer_url'), patch.object(cb.time, 'sleep'), \
+                patch.object(self.client, '_json', return_value=metadata) as refresh, \
+                patch.object(self.client.opener, 'open', side_effect=[
+                    Response(b'cor'), Response(b'correct'), Response(b'invalid')]) as opened:
+            self.client.verify(7, digest, 7, metadata=metadata)
+            self.assertEqual(refresh.call_count, 1)
+            with self.assertRaisesRegex(cb.BackupError, 'SHA-256'):
+                self.client.verify(7, digest, 7, metadata=metadata)
+            self.assertEqual(opened.call_count, 3)
+
+    def test_only_empty_session_server_errors_get_the_special_retry_policy(self):
+        source = self.base / 'source'
+        for content, status, expected in [(b'', 502, True), (b'content', 502, False),
+                                          (b'', 401, False), (b'', 429, False)]:
+            source.write_bytes(content)
+            with patch.object(self.client, 'start_upload', side_effect=cb.BackupError('test', status)):
+                with self.assertRaises(cb.BackupError) as captured:
+                    self.client.upload(source, source.name, 7)
+            self.assertEqual(isinstance(captured.exception, cb.EmptyUploadUnavailable), expected)
+            self.assertEqual(captured.exception.status, status)
 
     def test_all_pages_are_collected_in_cloud_order(self):
         seen = []
